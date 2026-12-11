@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set VERSION=v1.6.3
+set VERSION=v1.6.4
 
 echo ========================================
 echo Building Lyricfy %VERSION%....

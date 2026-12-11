@@ -1,0 +1,18 @@
+# Lyricfy v1.6.4 Release Notes
+
+## Performance & Efficiency
+
+- **Faster local `.lrc` lookup:** Exact-match `.lrc` files resolve directly without scanning the lyrics folders. Fuzzy matching now uses a lazily built, auto-invalidated title index instead of rescanning every file on each track change.
+- **Smarter LRCLIB network handling:** Request timeouts no longer trigger a duplicate search request to the same host, and confirmed missing tracks are negatively cached briefly to avoid redundant retries.
+- **Lower idle CPU usage:** Lyric rendering uses an adaptive single-shot timer scheduled for the next lyric timestamp instead of waking up 20 times per second, and stops completely while paused or idle. Unchanged playback polls skip redundant UI and Cinematic updates.
+- **Native Windows 11 taskbar detection:** Taskbar Left accessibility lookup now uses in-process COM UI Automation instead of spawning `powershell.exe` every 5 seconds, with a 30-second cache that invalidates automatically on monitor or DPI changes.
+- **Persistent Windows media polling:** Windows media session polling reuses a single `asyncio` event loop and cached session manager across polls, and Windows cover artwork is no longer duplicated in a second 8 MiB cache.
+- **Lighter Classic & Cinematic rendering:** Rounded album cover pixmaps are cached per size, non-visual Settings edits no longer re-parse stylesheets, topmost checks skip redundant Win32 calls when already on top, and the placement timer only runs while docked and visible.
+- **Faster Cinematic artwork & GPU blur:** Cinematic serves downscaled covers (`<= 104×104`) directly through `QQuickImageProvider` (eliminating full-resolution PNG + Base64 roundtrips) and renders the `blobs` ambient blur pass at quarter resolution.
+- **Faster startup & lower baseline RAM:** Updater, `cryptography`, `packaging`, and `requests` imports are deferred until needed, reducing Classic private memory by ~24% and Cinematic private memory by ~19%.
+- **Cleaner packaged build:** `Lyricfy.spec` now compiles bytecode with `optimize=1` and disables UPX decompression overhead while keeping the single-file `Lyricfy.exe` output.
+
+## Compatibility
+
+- Existing settings (`.env`), Spotify token cache, and local/downloaded `.lrc` files remain fully compatible without migration.
+- All Classic placements, Cinematic modes, shortcuts, and signed update verification keep their existing behavior.

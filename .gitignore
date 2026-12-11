@@ -40,6 +40,7 @@ releases/*
 !releases/release-v1.6.1.txt
 !releases/release-v1.6.2.txt
 !releases/release-v1.6.3.txt
+!releases/release-v1.6.4.txt
 
 # Local recording tools and intermediate captures; published previews stay tracked.
 /tools/recording/
