@@ -520,6 +520,8 @@ Item {
                 Item {
                     anchors.fill: parent
                     layer.enabled: true
+                    layer.smooth: true
+                    layer.textureSize: Qt.size(Math.max(128, Math.round(width / 4)), Math.max(128, Math.round(height / 4)))
                     layer.effect: MultiEffect {
                         blurEnabled: true
                         blur: 0.70
@@ -1329,9 +1331,11 @@ Item {
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
             source: cinematic.artwork
+            sourceSize: Qt.size(104, 104)
+            cache: false
             fillMode: Image.PreserveAspectCrop
             visible: opts.show_cover && source.toString().length > 0
-            asynchronous: true
+            asynchronous: false
         }
         Text {
             id: info
