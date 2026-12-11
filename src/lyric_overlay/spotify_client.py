@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from .config import SPOTIFY_API_PLAYBACK_SOURCE, TOKEN_CACHE, WINDOWS_PLAYBACK_SOURCE
-from .models import TrackInfo
 from .memory_cache import ByteCache
+from .models import TrackInfo
 
 
 SPOTIFY_SCOPES = "user-read-currently-playing user-read-playback-state"
@@ -33,6 +33,8 @@ class PlaybackClient(Protocol):
 
 
 class WindowsMediaSpotifyClient:
+    _data_reader_class = None
+
     def __init__(self) -> None:
         try:
             from winsdk.windows.media.control import (
@@ -49,23 +51,46 @@ class WindowsMediaSpotifyClient:
         self._cover_cache = ByteCache()
         self._cover_retry_at: OrderedDict[str, float] = OrderedDict()
         self._artwork_enabled = True
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._manager = None
+        self._manager_key: tuple[object, int] | None = None
 
     def set_artwork_enabled(self, enabled: bool) -> None:
         # Caches are mutated only by the polling thread.
         self._artwork_enabled = enabled
 
+    def close(self) -> None:
+        self._manager = None
+        self._manager_key = None
+        loop = self._loop
+        self._loop = None
+        if loop is not None and not loop.is_closed():
+            loop.close()
+
     def get_current_track(self) -> TrackInfo | None:
+        if self._loop is None or self._loop.is_closed():
+            self._loop = asyncio.new_event_loop()
         try:
-            return asyncio.run(asyncio.wait_for(self._get_current_track_async(), timeout=2.0))
+            return self._loop.run_until_complete(
+                asyncio.wait_for(self._get_current_track_async(), timeout=2.0)
+            )
         except (TimeoutError, asyncio.TimeoutError):
+            self._manager = None
+            self._manager_key = None
             return None
         except OSError as exc:
+            self._manager = None
+            self._manager_key = None
             if getattr(exc, "winerror", None) in WINDOWS_MEDIA_TRANSIENT_WINERRORS:
                 return None
             raise
 
     async def _get_current_track_async(self) -> TrackInfo | None:
-        manager = await self._manager_class.request_async()
+        loop_key = (self._manager_class, id(asyncio.get_running_loop()))
+        if self._manager is None or self._manager_key != loop_key:
+            self._manager = await self._manager_class.request_async()
+            self._manager_key = loop_key
+        manager = self._manager
         session = self._pick_spotify_session(manager.get_current_session(), manager.get_sessions())
         if session is None:
             return None
@@ -128,20 +153,25 @@ class WindowsMediaSpotifyClient:
             cover_data=cover_data,
         )
 
-    @staticmethod
-    async def _read_thumbnail_bytes(thumbnail) -> bytes | None:
+    @classmethod
+    async def _read_thumbnail_bytes(cls, thumbnail) -> bytes | None:
         if thumbnail is None:
             return None
         stream = reader = input_stream = None
         try:
-            from winsdk.windows.storage.streams import DataReader
+            data_reader = cls._data_reader_class
+            if data_reader is None:
+                from winsdk.windows.storage.streams import DataReader
+
+                cls._data_reader_class = DataReader
+                data_reader = DataReader
 
             stream = await asyncio.wait_for(thumbnail.open_read_async(), timeout=2.0)
             size = int(stream.size)
             if size <= 0 or size > MAX_WINDOWS_COVER_BYTES:
                 return None
             input_stream = stream.get_input_stream_at(0)
-            reader = DataReader(input_stream)
+            reader = data_reader(input_stream)
             loaded = await asyncio.wait_for(reader.load_async(size), timeout=2.0)
             if loaded <= 0:
                 return None

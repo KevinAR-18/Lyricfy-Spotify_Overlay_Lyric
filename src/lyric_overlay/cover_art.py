@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import threading
+from typing import TYPE_CHECKING
 
-import requests
-
-from .models import TrackInfo
 from .memory_cache import ByteCache
+from .models import TrackInfo
+
+if TYPE_CHECKING:
+    import requests
 
 
 MAX_COVER_BYTES = 8 * 1024 * 1024
@@ -17,32 +19,50 @@ class CoverArtRepository:
         self.max_entries = max(1, max_entries)
         self._cache = ByteCache(self.max_entries, max_bytes)
         self._lock = threading.Lock()
-        self._session = requests.Session()
-        self._session.headers.update({"User-Agent": "Lyricfy/1.4"})
+        self._session_instance: requests.Session | None = None
+
+    @property
+    def _session(self) -> requests.Session:
+        with self._lock:
+            if self._session_instance is None:
+                import requests
+
+                session = requests.Session()
+                session.headers.update({"User-Agent": "Lyricfy/1.4"})
+                self._session_instance = session
+            return self._session_instance
 
     def get_cover(self, track: TrackInfo) -> bytes | None:
-        with self._lock:
-            return self._get_cover(track)
+        # Windows media thumbnails are already cached in WindowsMediaSpotifyClient;
+        # avoid storing a second 8 MiB copy of the same bytes here.
+        if track.cover_data:
+            return track.cover_data
 
-    def _get_cover(self, track: TrackInfo) -> bytes | None:
         key = track.track_id
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
 
-        data = track.cover_data or self._download_cover(track.cover_url)
+        data = self._download_cover(track.cover_url)
         if data is not None:
-            self._cache[key] = data
+            with self._lock:
+                self._cache[key] = data
         return data
 
     def close(self) -> None:
         with self._lock:
             self._cache.clear()
-            self._session.close()
+            session = self._session_instance
+            self._session_instance = None
+        if session is not None:
+            session.close()
 
     def _download_cover(self, url: str | None) -> bytes | None:
         if not url:
             return None
+        import requests
+
         response = None
         try:
             response = self._session.get(url, timeout=COVER_TIMEOUT_SECONDS, stream=True)
