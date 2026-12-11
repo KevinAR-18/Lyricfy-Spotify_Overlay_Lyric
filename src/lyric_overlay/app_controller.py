@@ -52,20 +52,27 @@ class PlaybackWorker(QObject):
         self._thread = None
 
     def _run(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                track = self.playback_client.get_current_track()
-                if self._stop_event.is_set():
-                    return
-                self.refreshed.emit(track)
-            except Exception as exc:  # noqa: BLE001
-                if not self._is_transient_error(exc):
-                    self.failed.emit(str(exc))
-            self._stop_event.wait(self.poll_interval_ms / 1000)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    track = self.playback_client.get_current_track()
+                    if self._stop_event.is_set():
+                        return
+                    self.refreshed.emit(track)
+                except Exception as exc:  # noqa: BLE001
+                    if not self._is_transient_error(exc):
+                        self.failed.emit(str(exc))
+                self._stop_event.wait(self.poll_interval_ms / 1000)
+        finally:
+            close = getattr(self.playback_client, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _is_transient_error(self, exc: Exception) -> bool:
         return getattr(exc, "winerror", None) in self._TRANSIENT_WINERRORS
-
 
 
 class LatestRequestWorker(QObject):
@@ -169,6 +176,8 @@ class AppController(QObject):
     cinematic_artwork = Signal(object)
     playback_error = Signal(str)
     _RENDER_INTERVAL_MS = 50
+    _MIN_RENDER_DELAY_MS = 16
+    _RENDER_WAKE_CUSHION_MS = 5
     _MAX_LYRICS_RETRIES = 3
     _LYRICS_RETRY_DELAY_SECONDS = 4.0
     _FETCHING_LYRICS_STATUS = "Fetching lyrics..."
@@ -195,13 +204,21 @@ class AppController(QObject):
         self._last_track_refresh_at = 0.0
         self._last_rendered_line: tuple[str, str] | None = None
         self._classic_frame = None
-        self._classic_progress = None
+        self._classic_progress: int | None = None
+        self._classic_progress_at = 0.0
+        self._cinematic_signature = None
+        self._cinematic_progress: int | None = None
+        self._cinematic_progress_at = 0.0
+        self._cinematic_was_playing = False
+        self._last_overlay_track_key = None
+        self._last_overlay_status_key = None
         self._lyrics_request_id = 0
         self._lyrics_retry_count = 0
         self._lyrics_retry_due_at = 0.0
         self._cover_request_id = 0
         self._cover_retry_due_at = 0.0
         self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
         self._render_timer.setInterval(self._RENDER_INTERVAL_MS)
         self._render_timer.timeout.connect(self._render_current_state)
         self.lyrics_worker.fetched.connect(self._apply_fetched_lyrics)
@@ -212,8 +229,7 @@ class AppController(QObject):
             self.overlay.set_track(None)
             self.overlay.set_lines(*self._playback_unavailable_lines())
             return
-        if not self._render_timer.isActive():
-            self._render_timer.start()
+        self._render_current_state()
         self._start_worker()
 
     def stop(self) -> None:
@@ -232,6 +248,13 @@ class AppController(QObject):
         self.lyrics_worker.close()
         self.cover_worker.close()
 
+    def apply_config(self, config: AppConfig) -> None:
+        """Apply updated settings immediately and reschedule lyric rendering."""
+        self.config = config
+        self._sync_artwork_requirement()
+        self._cinematic_signature = None
+        self._render_current_state()
+
     def reconnect(
         self,
         playback_client: PlaybackClient | None,
@@ -241,6 +264,13 @@ class AppController(QObject):
         self.stop()
         self._classic_frame = None
         self._classic_progress = None
+        self._classic_progress_at = 0.0
+        self._cinematic_signature = None
+        self._cinematic_progress = None
+        self._cinematic_progress_at = 0.0
+        self._cinematic_was_playing = False
+        self._last_overlay_track_key = None
+        self._last_overlay_status_key = None
         self.playback_client = playback_client
         self.config = config
         self._sync_artwork_requirement()
@@ -268,14 +298,13 @@ class AppController(QObject):
     def resume_polling(self) -> None:
         if self.playback_client is None:
             return
-        if not self._render_timer.isActive():
-            self._render_timer.start()
         track = self.snapshot.track
         if track is not None:
             if self.snapshot.lyrics is None or self.snapshot.lyrics.source == "loading":
                 self._request_lyrics(track)
             if self._needs_cover() and self._cover_retry_due_at:
                 self._request_album_cover(track)
+            self._render_current_state()
         self._start_worker()
 
     def refresh(self, track: TrackInfo | None) -> None:
@@ -287,12 +316,16 @@ class AppController(QObject):
             self._lyrics_retry_due_at = 0.0
             self._cover_request_id += 1
             self._cover_retry_due_at = 0.0
+            was_empty = self._last_overlay_track_key == ("none",)
             self.snapshot = PlaybackSnapshot(track=None, lyrics=LyricsData(source="none", lines=[]))
             self.sync_engine.set_lyrics(self.snapshot.lyrics)
-            self.overlay.set_track(None)
-            self.overlay.set_album_cover(None)
-            self.overlay.set_lines("", "")
-            self.overlay.show_status("")
+            if not was_empty:
+                self._last_overlay_track_key = ("none",)
+                self._last_overlay_status_key = ("status", "")
+                self.overlay.set_track(None)
+                self.overlay.set_album_cover(None)
+                self.overlay.set_lines("", "")
+                self.overlay.show_status("")
             self._render_current_state()
             return
 
@@ -301,6 +334,7 @@ class AppController(QObject):
         if track_changed:
             self._lyrics_retry_count = 0
             self._lyrics_retry_due_at = 0.0
+            self._last_rendered_line = None
             self.snapshot = PlaybackSnapshot(track=track, lyrics=LyricsData(source="none", lines=[]))
             self._cover_request_id += 1
             self._cover_retry_due_at = 0.0
@@ -316,16 +350,27 @@ class AppController(QObject):
                 self._request_album_cover(track)
 
         self._last_track_refresh_at = time.monotonic()
-        self._last_rendered_line = None
         lyrics_source = self.snapshot.lyrics.source if self.snapshot.lyrics else ""
-        self.overlay.set_track(track, lyrics_source=lyrics_source)
+        overlay_track_key = (track.track_id, track.title, track.artist, track.is_playing, lyrics_source)
+        if overlay_track_key != self._last_overlay_track_key:
+            self._last_overlay_track_key = overlay_track_key
+            self.overlay.set_track(track, lyrics_source=lyrics_source)
 
         if not track.is_playing:
-            self.overlay.set_paused()
+            status_key = ("paused",)
+            if status_key != self._last_overlay_status_key:
+                self._last_overlay_status_key = status_key
+                self.overlay.set_paused()
         elif self._should_show_fetching_status():
-            self.overlay.show_status(self._FETCHING_LYRICS_STATUS)
+            status_key = ("status", self._FETCHING_LYRICS_STATUS)
+            if status_key != self._last_overlay_status_key:
+                self._last_overlay_status_key = status_key
+                self.overlay.show_status(self._FETCHING_LYRICS_STATUS)
         else:
-            self.overlay.show_status("")
+            status_key = ("status", "")
+            if status_key != self._last_overlay_status_key:
+                self._last_overlay_status_key = status_key
+                self.overlay.show_status("")
 
         self._render_current_state()
 
@@ -365,8 +410,10 @@ class AppController(QObject):
         self.cinematic_artwork.emit(data)
 
     def show_error(self, message: str) -> None:
-        self.playback_error.emit(self._format_error_message(message))
-        self.overlay.show_status(self._format_error_message(message))
+        formatted = self._format_error_message(message)
+        self._last_overlay_status_key = ("error", formatted)
+        self.playback_error.emit(formatted)
+        self.overlay.show_status(formatted)
 
     def _apply_fetched_lyrics(self, track_id: str, lyrics: LyricsData, request_id: int) -> None:
         current_track = self.snapshot.track
@@ -378,21 +425,40 @@ class AppController(QObject):
         self.snapshot.lyrics = lyrics
         self.sync_engine.set_lyrics(lyrics)
         self._last_rendered_line = None
+        self._cinematic_signature = None
+        self._last_overlay_track_key = (
+            current_track.track_id,
+            current_track.title,
+            current_track.artist,
+            current_track.is_playing,
+            lyrics.source,
+        )
         self.overlay.set_track(current_track, lyrics_source=lyrics.source)
         if lyrics.is_empty:
-            self._lyrics_retry_count += 1
-            self._lyrics_retry_due_at = time.monotonic() + self._LYRICS_RETRY_DELAY_SECONDS
-            if self._lyrics_retry_count >= self._MAX_LYRICS_RETRIES:
+            if not lyrics.retryable:
+                self._lyrics_retry_count = self._MAX_LYRICS_RETRIES
+                self._lyrics_retry_due_at = 0.0
                 self.overlay.show_no_lyrics_notice()
+                self._last_overlay_status_key = ("status", "")
                 self.overlay.show_status("")
             else:
-                self.overlay.show_status(self._FETCHING_LYRICS_STATUS)
+                self._lyrics_retry_count += 1
+                self._lyrics_retry_due_at = time.monotonic() + self._LYRICS_RETRY_DELAY_SECONDS
+                if self._lyrics_retry_count >= self._MAX_LYRICS_RETRIES:
+                    self.overlay.show_no_lyrics_notice()
+                    self._last_overlay_status_key = ("status", "")
+                    self.overlay.show_status("")
+                else:
+                    self._last_overlay_status_key = ("status", self._FETCHING_LYRICS_STATUS)
+                    self.overlay.show_status(self._FETCHING_LYRICS_STATUS)
         else:
             self._lyrics_retry_count = 0
             self._lyrics_retry_due_at = 0.0
+            self._last_overlay_status_key = ("status", "")
             self.overlay.show_status("")
 
         if current_track.is_playing and not lyrics.is_empty:
+            self._last_overlay_status_key = ("status", "")
             self.overlay.show_status("")
 
         self._render_current_state()
@@ -403,12 +469,14 @@ class AppController(QObject):
         loading_lyrics = LyricsData(source="loading", lines=[])
         self.snapshot.lyrics = loading_lyrics
         self.sync_engine.set_lyrics(loading_lyrics)
+        self._cinematic_signature = None
+        self._last_overlay_status_key = ("status", self._FETCHING_LYRICS_STATUS)
         self.overlay.show_status(self._FETCHING_LYRICS_STATUS)
         self.lyrics_worker.fetch(track, self._lyrics_request_id)
 
     def _retry_lyrics_if_needed(self, track: TrackInfo) -> None:
         lyrics = self.snapshot.lyrics
-        if lyrics is None or lyrics.source != "none":
+        if lyrics is None or lyrics.source != "none" or not lyrics.retryable:
             return
         if self._lyrics_retry_count >= self._MAX_LYRICS_RETRIES:
             return
@@ -431,49 +499,74 @@ class AppController(QObject):
         self.worker.failed.connect(self.show_error)
         self.worker.start()
 
+    def _sync_render_timer(self, track: TrackInfo | None, adjusted_progress_ms: int, next_line) -> None:
+        if track is None or not track.is_playing or next_line is None:
+            if self._render_timer.isActive():
+                self._render_timer.stop()
+            return
+
+        remaining_ms = next_line.timestamp_ms - adjusted_progress_ms
+        delay_ms = max(self._MIN_RENDER_DELAY_MS, remaining_ms + self._RENDER_WAKE_CUSHION_MS)
+        self._render_timer.start(delay_ms)
+
     def _render_current_state(self) -> None:
         track = self.snapshot.track
         if track is None:
+            self._render_timer.stop()
             self._render_cinematic_state(0, -1)
             self._classic_frame = None
             self._classic_progress = None
+            self._classic_progress_at = 0.0
             return
 
+        now = time.monotonic()
         estimated_progress_ms = self._estimated_progress_ms(track)
         adjusted_progress_ms = max(0, estimated_progress_ms + self.config.lyric_offset_ms)
         active_index, active_line = self.sync_engine.current_line(adjusted_progress_ms)
-        self._render_cinematic_state(adjusted_progress_ms, active_index)
         next_line = self.sync_engine.next_line(active_index)
+        self._sync_render_timer(track, adjusted_progress_ms, next_line)
+        self._render_cinematic_state(adjusted_progress_ms, active_index, now=now)
         rendered_line = (
             active_line.text if active_line else "",
             next_line.text if next_line else "",
         )
 
         identity = (track.track_id, active_index, track.is_playing)
-        discontinuity = self._classic_progress is not None and (
-            adjusted_progress_ms < self._classic_progress - 200
-            or adjusted_progress_ms > self._classic_progress + 1500
-        )
-        self._classic_progress = adjusted_progress_ms
         previous_identity = self._classic_frame
+        was_playing = bool(previous_identity and previous_identity[2])
+        if self._classic_progress is None:
+            discontinuity = False
+        else:
+            expected_progress = self._classic_progress
+            if was_playing and self._classic_progress_at > 0.0:
+                expected_progress += max(0, int((now - self._classic_progress_at) * 1000))
+            discontinuity = (
+                adjusted_progress_ms < self._classic_progress - 200
+                or adjusted_progress_ms > expected_progress + 1500
+            )
+        self._classic_progress = adjusted_progress_ms
+        self._classic_progress_at = now
         self._classic_frame = identity
         if rendered_line == self._last_rendered_line and identity == previous_identity and not discontinuity:
             return
 
-        sequential = (previous_identity is not None and track.is_playing and previous_identity[2]
-                      and previous_identity[0] == track.track_id
-                      and active_index == previous_identity[1] + 1 and not discontinuity)
+        sequential = (
+            previous_identity is not None
+            and track.is_playing
+            and previous_identity[2]
+            and previous_identity[0] == track.track_id
+            and active_index == previous_identity[1] + 1
+            and not discontinuity
+        )
         remaining = next_line.timestamp_ms - adjusted_progress_ms if next_line else 1000
         duration = max(0, min(360, int(remaining * 0.45))) if sequential else 0
         self._last_rendered_line = rendered_line
         self.overlay.set_lines(*rendered_line, transition_ms=duration)
 
-    def _render_cinematic_state(self, progress: int, index: int) -> None:
+    def _render_cinematic_state(self, progress: int, index: int, *, now: float | None = None) -> None:
         track = self.snapshot.track
         lyrics = self.snapshot.lyrics
         lines = lyrics.lines if lyrics else []
-        rows = [{"index": i, "text": lines[i].text}
-                for i in range(max(0, index - 2), min(len(lines), index + 3))]
         message = ""
         if not track:
             message = "Waiting for Spotify playback"
@@ -483,11 +576,52 @@ class AppController(QObject):
             message = "♪"
         elif not lines[index].text.strip():
             message = "♪"
+
+        now = time.monotonic() if now is None else now
+        playing = bool(track and track.is_playing)
+        track_id = track.track_id if track else ""
+        signature = (
+            track_id,
+            track.title if track else "Lyricfy",
+            track.artist if track else "Open Spotify to start",
+            playing,
+            index,
+            message,
+            id(lines),
+            len(lines),
+        )
+        if self._cinematic_progress is None:
+            discontinuity = False
+        else:
+            expected_progress = self._cinematic_progress
+            if self._cinematic_was_playing and self._cinematic_progress_at > 0.0:
+                expected_progress += max(0, int((now - self._cinematic_progress_at) * 1000))
+            discontinuity = (
+                progress < self._cinematic_progress - 200
+                or progress > expected_progress + 1500
+            )
+        self._cinematic_progress = progress
+        self._cinematic_progress_at = now
+        self._cinematic_was_playing = playing
+        if signature == self._cinematic_signature and not discontinuity:
+            return
+
+        self._cinematic_signature = signature
+        rows = [
+            {"index": i, "text": lines[i].text}
+            for i in range(max(0, index - 2), min(len(lines), index + 3))
+        ]
         remaining = lines[index + 1].timestamp_ms - progress if index + 1 < len(lines) else 1000
         self.cinematic_frame.emit({
-            "track": track.track_id if track else "", "title": track.title if track else "Lyricfy",
-            "artist": track.artist if track else "Open Spotify to start", "playing": bool(track and track.is_playing),
-            "index": index, "rows": rows, "progress": progress, "remaining": remaining, "message": message,
+            "track": track_id,
+            "title": track.title if track else "Lyricfy",
+            "artist": track.artist if track else "Open Spotify to start",
+            "playing": playing,
+            "index": index,
+            "rows": rows,
+            "progress": progress,
+            "remaining": remaining,
+            "message": message,
         })
 
     def _estimated_progress_ms(self, track: TrackInfo) -> int:
