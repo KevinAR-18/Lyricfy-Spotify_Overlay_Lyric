@@ -11,11 +11,16 @@ from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lyric_overlay.app_controller import AppController
 from lyric_overlay import __version__
+from lyric_overlay.app_controller import AppController
 from lyric_overlay.config import (
-    AppConfig, ICON_FILE, SPOTIFY_API_PLAYBACK_SOURCE, ensure_directories,
-    ensure_env_file, load_config, save_config,
+    AppConfig,
+    ICON_FILE,
+    SPOTIFY_API_PLAYBACK_SOURCE,
+    ensure_directories,
+    ensure_env_file,
+    load_config,
+    save_config,
 )
 from lyric_overlay.lyrics import LyricsRepository
 from lyric_overlay.overlay import OverlayWindow, create_application
@@ -96,7 +101,7 @@ class SettingsCoordinator:
             self.overlay.settings_feedback.setText(f"Could not save settings: {exc}")
             return
         set_windows_autostart(config.autostart_enabled, config.autostart_start_hidden)
-        self.controller.config = config
+        self.controller.apply_config(config)
         self.overlay.load_config_values(config)
         self.cinematic.sync_config(config)
         self.controller.lyrics_repository.set_lrclib_enabled(config.lrclib_enabled)
@@ -213,6 +218,7 @@ def main() -> int:
     coordinator = SettingsCoordinator(overlay, controller, cinematic)
 
     tray = None
+    updater = None
 
     def quit_app():
         overlay.allow_exit()
@@ -221,15 +227,27 @@ def main() -> int:
             tray.hide()
         app.quit()
 
-    from lyric_overlay.updater import UpdateCoordinator
-    updater = UpdateCoordinator(quit_app, app)
+    def get_updater():
+        nonlocal updater
+        if updater is None:
+            from lyric_overlay.updater import UpdateCoordinator
+
+            updater = UpdateCoordinator(quit_app, app)
+        return updater
+
+    def check_updates(manual: bool = False) -> None:
+        get_updater().check(manual=manual)
+
+    def wait_for_updater() -> None:
+        if updater is not None:
+            updater.pool.waitForDone()
 
     if QSystemTrayIcon.isSystemTrayAvailable():
         tray = QSystemTrayIcon(app)
         if ICON_FILE.exists():
             tray.setIcon(QIcon(str(ICON_FILE)))
         tray.setToolTip(APP_NAME)
-        tray_menu = create_tray_menu(overlay, controller, cinematic, quit_app, lambda: updater.check(manual=True))
+        tray_menu = create_tray_menu(overlay, controller, cinematic, quit_app, lambda: check_updates(manual=True))
         tray.setContextMenu(tray_menu)
         tray.activated.connect(lambda reason: cinematic.show() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
         tray.show()
@@ -249,7 +267,7 @@ def main() -> int:
     overlay.overlay_hidden.connect(cinematic.pause_if_hidden)
     overlay.overlay_shown.connect(controller.resume_polling)
     app.aboutToQuit.connect(controller.shutdown)
-    app.aboutToQuit.connect(updater.pool.waitForDone)
+    app.aboutToQuit.connect(wait_for_updater)
     app.aboutToQuit.connect(cinematic.shutdown)
     overlay.set_track(None)
     overlay.set_lines("Starting Lyricfy…", "Connecting to Spotify playback")
@@ -258,7 +276,7 @@ def main() -> int:
     else:
         cinematic.show()
     QTimer.singleShot(0, coordinator.reconnect)
-    QTimer.singleShot(5000, updater.check)
+    QTimer.singleShot(5000, check_updates)
     return app.exec()
 
 

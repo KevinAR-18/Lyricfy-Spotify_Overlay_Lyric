@@ -11,10 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from packaging.version import InvalidVersion, Version
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, QTimer
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import QMessageBox
 
 from . import __version__
@@ -33,6 +30,8 @@ class UpdateError(Exception):
 
 
 def _version(value):
+    from packaging.version import InvalidVersion, Version
+
     try:
         result = Version(value.removeprefix("v"))
     except (InvalidVersion, AttributeError) as exc:
@@ -77,6 +76,9 @@ def find_update(current_version=__version__):
         raise UpdateError("Update signing key is not configured in this build")
     manifest_bytes = _download_small(_asset(release, MANIFEST_NAME), 16384)
     signature = _download_small(_asset(release, SIGNATURE_NAME), 128)
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     try:
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(PUBLIC_KEY_HEX)).verify(signature, manifest_bytes)
         manifest = json.loads(manifest_bytes)
