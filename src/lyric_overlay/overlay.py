@@ -11,6 +11,7 @@ from .font_combobox import CompactFontComboBox
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QEvent, QEasingCurve, QPoint, QRect, QRectF, QSize, QPropertyAnimation, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImageReader, QPainter, QPainterPath, QPen, QPixmap, QKeySequence, QShortcut
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -67,23 +68,58 @@ def shortcuts_guide_text() -> str:
     return "\n".join(f"{shortcut}  {description}" for shortcut, description in shortcuts_guide_lines())
 
 
+if sys.platform.startswith("win"):
+    import ctypes as _ctypes
+    from ctypes import wintypes as _wintypes
+
+    _WIN32_USER32 = _ctypes.windll.user32
+    _WIN32_DWMAPI = _ctypes.windll.dwmapi
+    _GET_WINDOW_LONG = getattr(_WIN32_USER32, "GetWindowLongPtrW", _WIN32_USER32.GetWindowLongW)
+    _SET_WINDOW_LONG = getattr(_WIN32_USER32, "SetWindowLongPtrW", _WIN32_USER32.SetWindowLongW)
+    _GET_WINDOW_LONG.argtypes = [_wintypes.HWND, _ctypes.c_int]
+    _GET_WINDOW_LONG.restype = _ctypes.c_ssize_t
+    _SET_WINDOW_LONG.argtypes = [_wintypes.HWND, _ctypes.c_int, _ctypes.c_ssize_t]
+    _SET_WINDOW_LONG.restype = _ctypes.c_ssize_t
+    _WIN32_USER32.SetWindowPos.argtypes = [
+        _wintypes.HWND,
+        _wintypes.HWND,
+        _ctypes.c_int,
+        _ctypes.c_int,
+        _ctypes.c_int,
+        _ctypes.c_int,
+        _wintypes.UINT,
+    ]
+    _WIN32_USER32.SetWindowPos.restype = _wintypes.BOOL
+    _WIN32_USER32.GetWindow.argtypes = [_wintypes.HWND, _wintypes.UINT]
+    _WIN32_USER32.GetWindow.restype = _wintypes.HWND
+    _WIN32_USER32.IsWindowVisible.argtypes = [_wintypes.HWND]
+    _WIN32_USER32.IsWindowVisible.restype = _wintypes.BOOL
+    _HWND_TOPMOST = _wintypes.HWND(-1)
+    _GW_HWNDPREV = 3
+    _GWL_STYLE = -16
+    _GWL_EXSTYLE = -20
+    _WS_EX_TOPMOST = 0x00000008
+else:
+    _ctypes = None
+    _wintypes = None
+    _WIN32_USER32 = None
+    _WIN32_DWMAPI = None
+    _GET_WINDOW_LONG = None
+    _SET_WINDOW_LONG = None
+    _HWND_TOPMOST = None
+    _GW_HWNDPREV = 3
+    _GWL_STYLE = -16
+    _GWL_EXSTYLE = -20
+    _WS_EX_TOPMOST = 0x00000008
+
+
 def suppress_windows_native_frame(widget: QWidget) -> None:
-    if not sys.platform.startswith("win"):
+    if _WIN32_USER32 is None or _WIN32_DWMAPI is None or _ctypes is None or _wintypes is None:
         return
 
     try:
-        import ctypes
-        from ctypes import wintypes
-    except ImportError:
-        return
+        hwnd = _wintypes.HWND(int(widget.winId()))
 
-    try:
-        hwnd = wintypes.HWND(int(widget.winId()))
-        user32 = ctypes.windll.user32
-        dwmapi = ctypes.windll.dwmapi
-
-        ggw_style = -16
-        ggw_exstyle = -20
         ws_caption = 0x00C00000
         ws_thickframe = 0x00040000
         ws_border = 0x00800000
@@ -100,22 +136,17 @@ def suppress_windows_native_frame(widget: QWidget) -> None:
         swp_noactivate = 0x0010
         swp_framechanged = 0x0020
 
-        get_window_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-        set_window_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-        get_window_long.restype = ctypes.c_ssize_t
-        set_window_long.restype = ctypes.c_ssize_t
-
-        style = get_window_long(hwnd, ggw_style)
+        style = _GET_WINDOW_LONG(hwnd, _GWL_STYLE)
         style &= ~(ws_caption | ws_thickframe | ws_border | ws_dlgframe)
-        set_window_long(hwnd, ggw_style, style)
+        _SET_WINDOW_LONG(hwnd, _GWL_STYLE, style)
 
-        exstyle = get_window_long(hwnd, ggw_exstyle)
+        exstyle = _GET_WINDOW_LONG(hwnd, _GWL_EXSTYLE)
         exstyle &= ~(ws_ex_dlgmodalframe | ws_ex_clientedge | ws_ex_staticedge | ws_ex_windowedge)
         exstyle &= ~ws_ex_appwindow
         exstyle |= ws_ex_toolwindow
-        set_window_long(hwnd, ggw_exstyle, exstyle)
+        _SET_WINDOW_LONG(hwnd, _GWL_EXSTYLE, exstyle)
 
-        user32.SetWindowPos(
+        _WIN32_USER32.SetWindowPos(
             hwnd,
             None,
             0,
@@ -125,51 +156,58 @@ def suppress_windows_native_frame(widget: QWidget) -> None:
             swp_nomove | swp_nosize | swp_nozorder | swp_noactivate | swp_framechanged,
         )
 
-        ncrendering_disabled = ctypes.c_int(1)
-        dwmapi.DwmSetWindowAttribute(
+        ncrendering_disabled = _ctypes.c_int(1)
+        _WIN32_DWMAPI.DwmSetWindowAttribute(
             hwnd,
             2,  # DWMWA_NCRENDERING_POLICY
-            ctypes.byref(ncrendering_disabled),
-            ctypes.sizeof(ncrendering_disabled),
+            _ctypes.byref(ncrendering_disabled),
+            _ctypes.sizeof(ncrendering_disabled),
         )
-        color_none = ctypes.c_uint(0xFFFFFFFE)
-        dwmapi.DwmSetWindowAttribute(
+        color_none = _ctypes.c_uint(0xFFFFFFFE)
+        _WIN32_DWMAPI.DwmSetWindowAttribute(
             hwnd,
             34,  # DWMWA_BORDER_COLOR
-            ctypes.byref(color_none),
-            ctypes.sizeof(color_none),
+            _ctypes.byref(color_none),
+            _ctypes.sizeof(color_none),
         )
-        corner_preference_do_not_round = ctypes.c_int(1)
-        dwmapi.DwmSetWindowAttribute(
+        corner_preference_do_not_round = _ctypes.c_int(1)
+        _WIN32_DWMAPI.DwmSetWindowAttribute(
             hwnd,
             33,  # DWMWA_WINDOW_CORNER_PREFERENCE
-            ctypes.byref(corner_preference_do_not_round),
-            ctypes.sizeof(corner_preference_do_not_round),
+            _ctypes.byref(corner_preference_do_not_round),
+            _ctypes.sizeof(corner_preference_do_not_round),
         )
     except (AttributeError, OSError, ValueError):
         return
 
 
-def force_windows_topmost(widget: QWidget) -> None:
-    if not sys.platform.startswith("win"):
+def _needs_topmost_reassert(hwnd) -> bool:
+    exstyle = _GET_WINDOW_LONG(hwnd, _GWL_EXSTYLE)
+    if not (exstyle & _WS_EX_TOPMOST):
+        return True
+    prev = _WIN32_USER32.GetWindow(hwnd, _GW_HWNDPREV)
+    while prev:
+        if _WIN32_USER32.IsWindowVisible(prev):
+            return True
+        prev = _WIN32_USER32.GetWindow(prev, _GW_HWNDPREV)
+    return False
+
+
+def force_windows_topmost(widget: QWidget, *, only_if_needed: bool = False) -> None:
+    if _WIN32_USER32 is None or _wintypes is None:
         return
 
     try:
-        import ctypes
-        from ctypes import wintypes
-    except ImportError:
-        return
-
-    try:
-        hwnd = wintypes.HWND(int(widget.winId()))
-        hwnd_topmost = wintypes.HWND(-1)
+        hwnd = _wintypes.HWND(int(widget.winId()))
+        if only_if_needed and not _needs_topmost_reassert(hwnd):
+            return
         swp_nosize = 0x0001
         swp_nomove = 0x0002
         swp_noactivate = 0x0010
         swp_showwindow = 0x0040
-        ctypes.windll.user32.SetWindowPos(
+        _WIN32_USER32.SetWindowPos(
             hwnd,
-            hwnd_topmost,
+            _HWND_TOPMOST,
             0,
             0,
             0,
@@ -186,13 +224,15 @@ class _PopupTopmostFilter(QObject):
         self._overlay = overlay
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if not isValid(self._overlay):
+            return False
         if event.type() == QEvent.Type.Show:
             self._overlay._topmost_timer.stop()
         elif event.type() == QEvent.Type.Hide:
             if self._overlay.isVisible() and not self._overlay._hide_requested:
                 self._overlay._topmost_timer.start()
                 force_windows_topmost(self._overlay)
-        return super().eventFilter(watched, event)
+        return False
 
 
 class OverlayWindow(QWidget):
@@ -271,6 +311,13 @@ class OverlayWindow(QWidget):
         self._floating_cover_mode = ALWAYS_FLOATING_COVER_MODE
         self._track_info_gap_px = 4
         self._album_cover_source: QPixmap | None = None
+        self._rounded_cover_cache: tuple[int, int, QPixmap] | None = None
+        self._cover_ui_state = None
+        self._applied_overlay_style_key = None
+        self._applied_settings_theme = None
+        self._applied_glow_color = None
+        self._applied_text_pref_key = None
+        self._preview_theme_key = None
         self._playback_source = WINDOWS_PLAYBACK_SOURCE
         self._show_settings_button = True
         self._show_hide_button = True
@@ -280,6 +327,7 @@ class OverlayWindow(QWidget):
         self._last_screen = None
         self._screen_signal_connected = False
         self._popup_filters: list[_PopupTopmostFilter] = []
+        self._guarded_popups: set[int] = set()
         self._resize_animation = QPropertyAnimation(self, b"geometry", self)
         self._resize_animation.setDuration(180)
         self._resize_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -289,16 +337,15 @@ class OverlayWindow(QWidget):
         self._dock_animation.setDuration(180)
         self._dock_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._topmost_timer = QTimer(self)
-        self._topmost_timer.setInterval(100)
+        self._topmost_timer.setInterval(500)
         self._topmost_timer.timeout.connect(self._keep_topmost_above_shell)
         self._transient_refresh_timer = QTimer(self)
         self._transient_refresh_timer.setSingleShot(True)
         self._transient_refresh_timer.timeout.connect(self._refresh_timed_overlay_state)
-        self._build_ui()
         self._placement_timer = QTimer(self)
         self._placement_timer.setInterval(1000)
         self._placement_timer.timeout.connect(self._refresh_placement)
-        self._placement_timer.start()
+        self._build_ui()
         self._settings_shortcut = QShortcut(QKeySequence("Shift+S"), self)
         self._settings_shortcut.activated.connect(self.toggle_settings)
         self._hide_shortcut = QShortcut(QKeySequence("Shift+F"), self)
@@ -319,6 +366,7 @@ class OverlayWindow(QWidget):
 
         root = QWidget(self)
         root.setObjectName("card")
+        self._card_widget = root
 
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
@@ -542,140 +590,150 @@ class OverlayWindow(QWidget):
         self._refresh_compact_text()
 
     def _apply_theme(self) -> None:
-        next_lyric_color = QColor(self._overlay_text_color)
-        if not next_lyric_color.isValid():
-            next_lyric_color = QColor("#F4F4F4")
-        next_lyric_color.setAlpha(153)
-        self.setStyleSheet(
-            f"""
-            QWidget#card {{
-                background: transparent;
-                border: none;
-            }}
-            QWidget#settingsPanel, QWidget#tabBody, QScrollArea, QTabWidget::pane {{
-                background: transparent;
-                border: none;
-            }}
-            QTabBar::tab {{
-                background: transparent;
-                color: {self._overlay_text_color};
-                border-bottom: 2px solid transparent;
-                padding: 8px 10px;
-                margin-bottom: 6px;
-            }}
-            QTabBar::tab:selected {{
-                background: rgba(255, 255, 255, 16);
-                border-bottom-color: {self._overlay_text_color};
-            }}
-            QPushButton:checked, QPushButton#primary {{
-                background: rgba(255, 255, 255, 38);
-                border-color: {self._overlay_text_color};
-            }}
-            QPushButton:hover {{ background: rgba(255, 255, 255, 32); }}
-            QScrollBar:vertical {{ background: transparent; width: 8px; }}
-            QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 65); min-height: 24px; border-radius: 4px; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-            QLabel {{
-                color: {self._overlay_text_color};
-                background: transparent;
-            }}
-            QLabel#compactLyric {{
-                color: {self._lyric_text_color};
-            }}
-            QLabel#trackMeta {{
-                color: {self._lyric_text_color};
-            }}
-            QLabel#nextLyric {{
-                color: {next_lyric_color.name(QColor.NameFormat.HexArgb)};
-            }}
-            QLabel#taskbarPauseBadge {{
-                color: #E5E3E7;
-                background: #29262A;
-                border: 1px solid #59525A;
-                border-radius: 4px;
-                padding: 0 2px;
-            }}
-            QLabel#sectionTitle {{
-                color: {self._overlay_text_color};
-                font: 9pt "Segoe UI Semibold";
-                letter-spacing: 0.5px;
-                padding-bottom: 2px;
-            }}
-            QLabel#shortcutsGuide {{
-                color: {self._overlay_text_color};
-                background: rgba(255, 255, 255, 10);
-                border: 1px solid rgba(255, 255, 255, 18);
-                border-radius: 12px;
-                padding: 8px 10px;
-                font: 9pt "Segoe UI";
-            }}
-            QLineEdit {{
-                background: rgba(255, 255, 255, 20);
-                border: 1px solid rgba(255, 255, 255, 30);
-                border-radius: 10px;
-                color: {self._overlay_text_color};
-                padding: 6px 10px;
-                min-height: 32px;
-            }}
-            QComboBox, QFontComboBox, QSpinBox {{
-                background: rgba(255, 255, 255, 20);
-                border: 1px solid rgba(255, 255, 255, 30);
-                border-radius: 10px;
-                color: {self._overlay_text_color};
-                padding: 6px 10px;
-                min-height: 32px;
-            }}
-            QComboBox QAbstractItemView, QFontComboBox QAbstractItemView {{
-                background: #171717;
-                color: {self._overlay_text_color};
-                border: 1px solid rgba(255, 255, 255, 28);
-                selection-background-color: rgba(255, 255, 255, 20);
-                selection-color: {self._overlay_text_color};
-                outline: 0;
-            }}
-            QSpinBox::up-button, QSpinBox::down-button {{
-                background: rgba(255, 255, 255, 12);
-                border: none;
-                width: 18px;
-                margin: 2px;
-                border-radius: 6px;
-            }}
-            QSpinBox::up-arrow, QSpinBox::down-arrow {{
-                width: 0px;
-                height: 0px;
-            }}
-            QCheckBox {{
-                color: {self._overlay_text_color};
-                background: transparent;
-            }}
-            QPushButton, QToolButton {{
-                background: rgba(255, 255, 255, 20);
-                border: 1px solid rgba(255, 255, 255, 28);
-                border-radius: 10px;
-                color: {self._overlay_text_color};
-                padding: 6px 10px;
-            }}
-            QPushButton {{
-                min-height: 36px;
-            }}
-            QToolButton {{
-                min-width: 24px;
-                max-width: 24px;
-                min-height: 24px;
-                max-height: 24px;
-                padding: 0px;
-                font: 9pt "Segoe UI Semibold";
-            }}
-            """
-        )
-        self.settings_panel.setStyleSheet(settings_stylesheet(self._settings_theme))
-        self.compact_label.setObjectName("compactLyric")
-        self.compact_label.style().unpolish(self.compact_label)
-        self.compact_label.style().polish(self.compact_label)
-        self.track_title_label.style().unpolish(self.track_title_label)
-        self.track_title_label.style().polish(self.track_title_label)
-        self._lyric_glow.setColor(QColor(self._lyric_glow_color))
+        overlay_style_key = (self._overlay_text_color, self._lyric_text_color)
+        if overlay_style_key != self._applied_overlay_style_key:
+            self._applied_overlay_style_key = overlay_style_key
+            next_lyric_color = QColor(self._overlay_text_color)
+            if not next_lyric_color.isValid():
+                next_lyric_color = QColor("#F4F4F4")
+            next_lyric_color.setAlpha(153)
+            self.setStyleSheet(
+                f"""
+                QWidget#card {{
+                    background: transparent;
+                    border: none;
+                }}
+                QWidget#settingsPanel, QWidget#tabBody, QScrollArea, QTabWidget::pane {{
+                    background: transparent;
+                    border: none;
+                }}
+                QTabBar::tab {{
+                    background: transparent;
+                    color: {self._overlay_text_color};
+                    border-bottom: 2px solid transparent;
+                    padding: 8px 10px;
+                    margin-bottom: 6px;
+                }}
+                QTabBar::tab:selected {{
+                    background: rgba(255, 255, 255, 16);
+                    border-bottom-color: {self._overlay_text_color};
+                }}
+                QPushButton:checked, QPushButton#primary {{
+                    background: rgba(255, 255, 255, 38);
+                    border-color: {self._overlay_text_color};
+                }}
+                QPushButton:hover {{ background: rgba(255, 255, 255, 32); }}
+                QScrollBar:vertical {{ background: transparent; width: 8px; }}
+                QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 65); min-height: 24px; border-radius: 4px; }}
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
+                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+                QLabel {{
+                    color: {self._overlay_text_color};
+                    background: transparent;
+                }}
+                QLabel#compactLyric {{
+                    color: {self._lyric_text_color};
+                }}
+                QLabel#trackMeta {{
+                    color: {self._lyric_text_color};
+                }}
+                QLabel#nextLyric {{
+                    color: {next_lyric_color.name(QColor.NameFormat.HexArgb)};
+                }}
+                QLabel#taskbarPauseBadge {{
+                    color: #E5E3E7;
+                    background: #29262A;
+                    border: 1px solid #59525A;
+                    border-radius: 4px;
+                    padding: 0 2px;
+                }}
+                QLabel#sectionTitle {{
+                    color: {self._overlay_text_color};
+                    font: 9pt "Segoe UI Semibold";
+                    letter-spacing: 0.5px;
+                    padding-bottom: 2px;
+                }}
+                QLabel#shortcutsGuide {{
+                    color: {self._overlay_text_color};
+                    background: rgba(255, 255, 255, 10);
+                    border: 1px solid rgba(255, 255, 255, 18);
+                    border-radius: 12px;
+                    padding: 8px 10px;
+                    font: 9pt "Segoe UI";
+                }}
+                QLineEdit {{
+                    background: rgba(255, 255, 255, 20);
+                    border: 1px solid rgba(255, 255, 255, 30);
+                    border-radius: 10px;
+                    color: {self._overlay_text_color};
+                    padding: 6px 10px;
+                    min-height: 32px;
+                }}
+                QComboBox, QFontComboBox, QSpinBox {{
+                    background: rgba(255, 255, 255, 20);
+                    border: 1px solid rgba(255, 255, 255, 30);
+                    border-radius: 10px;
+                    color: {self._overlay_text_color};
+                    padding: 6px 10px;
+                    min-height: 32px;
+                }}
+                QComboBox QAbstractItemView, QFontComboBox QAbstractItemView {{
+                    background: #171717;
+                    color: {self._overlay_text_color};
+                    border: 1px solid rgba(255, 255, 255, 28);
+                    selection-background-color: rgba(255, 255, 255, 20);
+                    selection-color: {self._overlay_text_color};
+                    outline: 0;
+                }}
+                QSpinBox::up-button, QSpinBox::down-button {{
+                    background: rgba(255, 255, 255, 12);
+                    border: none;
+                    width: 18px;
+                    margin: 2px;
+                    border-radius: 6px;
+                }}
+                QSpinBox::up-arrow, QSpinBox::down-arrow {{
+                    width: 0px;
+                    height: 0px;
+                }}
+                QCheckBox {{
+                    color: {self._overlay_text_color};
+                    background: transparent;
+                }}
+                QPushButton, QToolButton {{
+                    background: rgba(255, 255, 255, 20);
+                    border: 1px solid rgba(255, 255, 255, 28);
+                    border-radius: 10px;
+                    color: {self._overlay_text_color};
+                    padding: 6px 10px;
+                }}
+                QPushButton {{
+                    min-height: 36px;
+                }}
+                QToolButton {{
+                    min-width: 24px;
+                    max-width: 24px;
+                    min-height: 24px;
+                    max-height: 24px;
+                    padding: 0px;
+                    font: 9pt "Segoe UI Semibold";
+                }}
+                """
+            )
+            self.compact_label.setObjectName("compactLyric")
+            self.compact_label.style().unpolish(self.compact_label)
+            self.compact_label.style().polish(self.compact_label)
+            self.track_title_label.style().unpolish(self.track_title_label)
+            self.track_title_label.style().polish(self.track_title_label)
+
+        if self._settings_theme != self._applied_settings_theme:
+            self._applied_settings_theme = self._settings_theme
+            self.settings_panel.setStyleSheet(settings_stylesheet(self._settings_theme))
+
+        if self._lyric_glow_color != self._applied_glow_color:
+            self._applied_glow_color = self._lyric_glow_color
+            self._lyric_glow.setColor(QColor(self._lyric_glow_color))
+
         self._apply_text_preferences()
         self.update()
 
@@ -685,8 +743,13 @@ class OverlayWindow(QWidget):
         return widget
 
     def _install_popup_topmost_guard(self, combo_box: QComboBox) -> None:
+        popup_window = combo_box.view().window()
+        popup_id = id(popup_window)
+        if popup_id in self._guarded_popups:
+            return
+        self._guarded_popups.add(popup_id)
         popup_filter = _PopupTopmostFilter(self)
-        combo_box.view().window().installEventFilter(popup_filter)
+        popup_window.installEventFilter(popup_filter)
         self._popup_filters.append(popup_filter)
 
     def _create_field(self, label_text: str, input_widget: QWidget) -> QWidget:
@@ -879,7 +942,35 @@ class OverlayWindow(QWidget):
             cinematic_options=deepcopy(self.cinematic_editor.options),
         )
 
+    @staticmethod
+    def _theme_key_for(config: AppConfig) -> tuple:
+        return (
+            normalize_theme(config.settings_theme),
+            config.taskbar_manual,
+            config.taskbar_width,
+            config.taskbar_left,
+            config.taskbar_bottom,
+            config.overlay_bg_color or "#0A0A0AEB",
+            config.overlay_text_color or "#F4F4F4",
+            config.lyric_text_color or "#F4F4F4",
+            config.lyric_glow_color or "#66CCFFFF",
+            config.lyric_toggle_color or "#1A1A1A",
+            config.lyric_font_family or "Segoe UI",
+            max(8, config.lyric_font_size or 11),
+            config.text_alignment or "left",
+            config.display_style or CARD_DISPLAY_STYLE,
+            config.placement,
+            config.placement_screen,
+            config.lyric_lines or SINGLE_LYRIC_LINES,
+            config.track_info_mode or TRACK_CHANGE_INFO_MODE,
+            config.show_album_cover,
+            config.floating_cover_mode or ALWAYS_FLOATING_COVER_MODE,
+            max(0, min(24, config.track_info_gap_px)),
+            max(0, min(40, config.overlay_corner_radius)),
+        )
+
     def apply_config_theme(self, config: AppConfig) -> None:
+        self._preview_theme_key = self._theme_key_for(config)
         self._settings_theme = normalize_theme(config.settings_theme)
         self._taskbar_manual = config.taskbar_manual
         self._taskbar_width = config.taskbar_width
@@ -905,6 +996,7 @@ class OverlayWindow(QWidget):
         self._sync_compact_text_spacing()
         self._apply_theme()
         self._sync_album_cover_ui()
+        self._sync_placement_timer()
 
     def set_playback_source(self, playback_source: str) -> None:
         self._playback_source = playback_source or WINDOWS_PLAYBACK_SOURCE
@@ -933,6 +1025,8 @@ class OverlayWindow(QWidget):
 
     def set_album_cover(self, data: bytes | None) -> None:
         self._album_cover_source = None
+        self._rounded_cover_cache = None
+        self._cover_ui_state = None
         if data:
             buffer = QBuffer()
             buffer.setData(QByteArray(data))
@@ -960,6 +1054,17 @@ class OverlayWindow(QWidget):
             and (self._placement == "taskbar_left" or self._placement == "free" or not self._lyrics_available)
             and (self._placement == "taskbar_left" or self._display_style == CARD_DISPLAY_STYLE or floating_visible)
         )
+        cover_key = self._album_cover_source.cacheKey() if (should_show and self._album_cover_source is not None) else None
+        alignment = (
+            Qt.AlignmentFlag.AlignBottom
+            if self._placement == "taskbar_left" and not self._expanded
+            else Qt.AlignmentFlag.AlignVCenter
+        )
+        ui_state = (should_show, cover_key, alignment)
+        if ui_state == self._cover_ui_state and (not self.album_cover_label.isHidden()) == should_show:
+            return
+        self._cover_ui_state = ui_state
+
         if should_show:
             self.album_cover_label.setPixmap(self._rounded_cover_pixmap(self._album_cover_source))
         else:
@@ -970,26 +1075,31 @@ class OverlayWindow(QWidget):
         self._apply_window_mode_if_needed()
         self.update()
 
-    def _rounded_cover_pixmap(self, source: QPixmap) -> QPixmap:
-        size = self._ALBUM_COVER_SIZE
+    def _rounded_cover_pixmap(self, source: QPixmap, size: int | None = None) -> QPixmap:
+        target_size = self._ALBUM_COVER_SIZE if size is None else size
+        cache_key = (source.cacheKey(), target_size)
+        if self._rounded_cover_cache is not None and self._rounded_cover_cache[:2] == cache_key:
+            return self._rounded_cover_cache[2]
         scaled = source.scaled(
-            size,
-            size,
+            target_size,
+            target_size,
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
             Qt.TransformationMode.SmoothTransformation,
         )
-        x = max(0, (scaled.width() - size) // 2)
-        y = max(0, (scaled.height() - size) // 2)
-        cropped = scaled.copy(x, y, size, size)
-        rounded = QPixmap(size, size)
+        x = max(0, (scaled.width() - target_size) // 2)
+        y = max(0, (scaled.height() - target_size) // 2)
+        cropped = scaled.copy(x, y, target_size, target_size)
+        rounded = QPixmap(target_size, target_size)
         rounded.fill(Qt.GlobalColor.transparent)
         painter = QPainter(rounded)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(0, 0, size, size), 8, 8)
+        radius = min(8.0, target_size / 2.0)
+        path.addRoundedRect(QRectF(0, 0, target_size, target_size), radius, radius)
         painter.setClipPath(path)
         painter.drawPixmap(0, 0, cropped)
         painter.end()
+        self._rounded_cover_cache = (source.cacheKey(), target_size, rounded)
         return rounded
 
     def _sync_album_cover_alignment(self) -> None:
@@ -1063,11 +1173,12 @@ class OverlayWindow(QWidget):
         self._resize_animation.stop()
         self._panel_animating = True
         self._expanded = expanded
+        self._sync_placement_timer()
         self._pause_badge.hide()
         self._pause_badge_row.setContentsMargins(0, 0, 0, 0)
         self.setWindowOpacity(1.0)
         if expanded:
-            self.findChild(QWidget, "card").layout().setContentsMargins(16, 12, 16, 12)
+            self._card_widget.layout().setContentsMargins(16, 12, 16, 12)
             self.compact_label.setMinimumWidth(0)
             self.compact_label.setWordWrap(True)
             line_height = self.compact_label.fontMetrics().lineSpacing()
@@ -1122,6 +1233,7 @@ class OverlayWindow(QWidget):
             self._compact_saved_position = None
             if self._placement != "free":
                 self._apply_dock_geometry()
+        self._sync_placement_timer()
 
     def close_settings_panel(self) -> None:
         if not self._expanded:
@@ -1153,10 +1265,12 @@ class OverlayWindow(QWidget):
         self.floating_cover_mode_input.setEnabled(floating and current.show_album_cover)
         if self._expanded:
             # Keep preview reversible; never persist through the preview path.
-            colors = (current.overlay_bg_color, current.overlay_text_color, current.lyric_text_color,
-                      current.lyric_glow_color, current.lyric_toggle_color)
-            if all(QColor(color).isValid() for color in colors):
-                self.apply_config_theme(current)
+            theme_key = self._theme_key_for(current)
+            if theme_key != self._preview_theme_key:
+                colors = (current.overlay_bg_color, current.overlay_text_color, current.lyric_text_color,
+                          current.lyric_glow_color, current.lyric_toggle_color)
+                if all(QColor(color).isValid() for color in colors):
+                    self.apply_config_theme(current)
 
     def sync_external_preferences(self, **updates) -> None:
         """Merge tray edits into both baseline and draft without replacing other fields."""
@@ -1566,25 +1680,28 @@ class OverlayWindow(QWidget):
         self._schedule_transient_refresh()
 
     def _apply_text_preferences(self) -> None:
-        compact_font = QFont(self._lyric_font_family, self._lyric_font_size)
-        compact_font.setBold(True)
-        self.compact_label.setFont(compact_font)
-        line_height = self.compact_label.fontMetrics().lineSpacing()
-        self.compact_label.setMaximumHeight(max(40, line_height * 2 + 6))
-        self.compact_label.setMinimumHeight(max(32, line_height + 4))
+        text_pref_key = (self._lyric_font_family, self._lyric_font_size, self._text_alignment)
+        if text_pref_key != self._applied_text_pref_key:
+            self._applied_text_pref_key = text_pref_key
+            compact_font = QFont(self._lyric_font_family, self._lyric_font_size)
+            compact_font.setBold(True)
+            self.compact_label.setFont(compact_font)
+            line_height = self.compact_label.fontMetrics().lineSpacing()
+            self.compact_label.setMaximumHeight(max(40, line_height * 2 + 6))
+            self.compact_label.setMinimumHeight(max(32, line_height + 4))
 
-        meta_font = QFont(self._lyric_font_family, max(8, self._lyric_font_size - 3))
-        self.track_title_label.setFont(meta_font)
-        self.status_label.setFont(meta_font)
-        next_font = QFont(self._lyric_font_family, max(8, self._lyric_font_size - 2))
-        next_font.setBold(False)
-        self.next_line_label.setFont(next_font)
+            meta_font = QFont(self._lyric_font_family, max(8, self._lyric_font_size - 3))
+            self.track_title_label.setFont(meta_font)
+            self.status_label.setFont(meta_font)
+            next_font = QFont(self._lyric_font_family, max(8, self._lyric_font_size - 2))
+            next_font.setBold(False)
+            self.next_line_label.setFont(next_font)
 
-        alignment = self._qt_alignment(self._text_alignment)
-        self.compact_label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
-        self.track_title_label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
-        self.status_label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
-        self.next_line_label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
+            alignment = self._qt_alignment(self._text_alignment)
+            self.compact_label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
+            self.track_title_label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
+            self.status_label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
+            self.next_line_label.setAlignment(alignment | Qt.AlignmentFlag.AlignVCenter)
         self._refresh_compact_text()
 
     def _elide_label_text(
@@ -1775,7 +1892,7 @@ class OverlayWindow(QWidget):
             if outer_layout is not None
             else self.contentsMargins()
         )
-        card_widget = self.findChild(QWidget, "card")
+        card_widget = self._card_widget
         card_layout = card_widget.layout() if card_widget is not None else None
         card_margins = card_layout.contentsMargins() if card_layout is not None else outer_margins
         content_width = max(320, target_width - outer_margins.left() - outer_margins.right())
@@ -1839,11 +1956,12 @@ class OverlayWindow(QWidget):
         self.setWindowOpacity(1.0)
         self._dock_animation.stop()
         self.compact_label.setMinimumWidth(500)
-        self.findChild(QWidget, "card").layout().setContentsMargins(16, 12, 16, 12)
+        self._card_widget.layout().setContentsMargins(16, 12, 16, 12)
         self.compact_label.setWordWrap(True)
         self.compact_label.setMinimumHeight(max(32, self.compact_label.fontMetrics().lineSpacing() + 4))
         self.compact_label.setMaximumHeight(max(40, self.compact_label.fontMetrics().lineSpacing() * 2 + 6))
         self.album_cover_label.setFixedSize(self._ALBUM_COVER_SIZE, self._ALBUM_COVER_SIZE)
+        self._sync_placement_timer()
         width_bonus = 0 if self._expanded else max(0, self._lyric_font_size - 11) * 16
         target_width = self._target_window_width() + width_bonus
         if self._expanded:
@@ -1866,12 +1984,27 @@ class OverlayWindow(QWidget):
         self.resize(target_width, target_height)
         self._reposition_after_resize()
 
+    def _sync_placement_timer(self) -> None:
+        should_run = (
+            self._placement != "free"
+            and not self._expanded
+            and not self._panel_animating
+            and not self._hide_requested
+            and self.isVisible()
+        )
+        if should_run:
+            if not self._placement_timer.isActive():
+                self._placement_timer.start()
+        elif self._placement_timer.isActive():
+            self._placement_timer.stop()
+
     def _refresh_placement(self) -> None:
         if self._placement != "free" and not self._expanded and not self._panel_animating and not self._hide_requested:
             self._apply_dock_geometry()
 
     def _apply_dock_geometry(self) -> None:
         self._resize_animation.stop()
+        self._sync_placement_timer()
         screens = QApplication.screens()
         screen = next((item for item in screens if item.name() == self._placement_screen), None)
         screen = screen or self.screen() or QApplication.primaryScreen()
@@ -1883,7 +2016,14 @@ class OverlayWindow(QWidget):
             key = (screen.name(), screen.geometry().getRect(), screen.devicePixelRatio())
             if not self._taskbar_manual:
                 now = time.monotonic()
-                if key != self._taskbar_detection_key or now - self._taskbar_detection_time >= 0.9:
+                detection_interval = (
+                    5.0 if (self._taskbar_area is not None and self._taskbar_area == self._taskbar_candidate) else 0.9
+                )
+                if key != self._taskbar_detection_key or now - self._taskbar_detection_time >= detection_interval:
+                    if key != self._taskbar_detection_key:
+                        from .platform.taskbar_accessibility import invalidate_controls
+
+                        invalidate_controls()
                     detected = taskbar_left_area(screen)
                     if key != self._taskbar_detection_key:
                         self._taskbar_area = detected
@@ -1907,7 +2047,7 @@ class OverlayWindow(QWidget):
                     self.settings_feedback.setText("Start detection unavailable; using manual taskbar bounds. Adjust width and insets to avoid Windows controls.")
         self.setWindowOpacity(1.0)
         self._sync_album_cover_alignment()
-        card = self.findChild(QWidget, "card")
+        card = self._card_widget
         taskbar = self._placement == "taskbar_left"
         left_padding, top_padding, right_padding, bottom_padding = (0, 6, 16, 0) if taskbar else (16, 6, 16, 6)
         if card is not None:
@@ -1919,7 +2059,9 @@ class OverlayWindow(QWidget):
         cover_size = self._ALBUM_COVER_SIZE if taskbar else max(16, base_height - 16)
         self.album_cover_label.setFixedSize(cover_size, cover_size)
         if self._album_cover_source is not None and not self.album_cover_label.isHidden():
-            self.album_cover_label.setPixmap(self._rounded_cover_pixmap(self._album_cover_source).scaled(cover_size, cover_size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            pixmap = self._rounded_cover_pixmap(self._album_cover_source, size=cover_size)
+            if self.album_cover_label.pixmap().cacheKey() != pixmap.cacheKey():
+                self.album_cover_label.setPixmap(pixmap)
         cover_width = cover_size + 10 if not self.album_cover_label.isHidden() else 0
         width = area.width() if area is not None else min(480, max(1, screen.availableGeometry().width() - 16))
         wrap = bool(self._lyrics_available and self._current_line_text)
@@ -2003,7 +2145,7 @@ class OverlayWindow(QWidget):
         outer_margins = outer_layout.contentsMargins()
         outer_height = outer_margins.top() + outer_margins.bottom()
 
-        card_widget = self.findChild(QWidget, "card")
+        card_widget = self._card_widget
         card_layout = card_widget.layout() if card_widget is not None else None
         card_margins = card_layout.contentsMargins() if card_layout is not None else outer_margins
         _, text_width = self._compact_layout_widths(target_width)
@@ -2120,6 +2262,7 @@ class OverlayWindow(QWidget):
         QTimer.singleShot(0, lambda: force_windows_topmost(self))
         if not self._hide_requested:
             self._topmost_timer.start()
+        self._sync_placement_timer()
         if not self._initial_positioned:
             self._apply_window_mode()
             self._initial_positioned = True
@@ -2146,12 +2289,15 @@ class OverlayWindow(QWidget):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
             QTimer.singleShot(0, self._restore_visible_above_shell)
+        elif event.type() == QEvent.Type.WindowDeactivate:
+            QTimer.singleShot(0, self._keep_topmost_above_shell)
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._lyric_transition.finish()
         self.compact_label.finish_transition()
         self.next_line_label.finish_transition()
         super().hideEvent(event)
+        self._sync_placement_timer()
         if self._allow_exit or self._hide_requested:
             return
         if event.spontaneous():
@@ -2167,7 +2313,7 @@ class OverlayWindow(QWidget):
             or QApplication.activeModalWidget() is not None
         ):
             return
-        force_windows_topmost(self)
+        force_windows_topmost(self, only_if_needed=True)
 
     def _restore_visible_above_shell(self) -> None:
         if self._allow_exit or self._hide_requested:
@@ -2297,9 +2443,8 @@ class OverlayWindow(QWidget):
             self._last_window_size = None
             self._sync_overlay_buttons_ui()
             self._sync_album_cover_ui()
+            self._apply_window_mode()
             self.update()
-            if self._expanded:
-                self._apply_window_mode()
 
         return was_dragging
 
@@ -2344,6 +2489,7 @@ class OverlayWindow(QWidget):
         self.raise_()
         self.activateWindow()
         self._topmost_timer.start()
+        self._sync_placement_timer()
         force_windows_topmost(self)
         if not was_visible:
             self.overlay_shown.emit()
@@ -2356,6 +2502,7 @@ class OverlayWindow(QWidget):
         was_visible = self.isVisible()
         self._hide_requested = True
         self._topmost_timer.stop()
+        self._placement_timer.stop()
         self.hide()
         if was_visible:
             self.overlay_hidden.emit()
