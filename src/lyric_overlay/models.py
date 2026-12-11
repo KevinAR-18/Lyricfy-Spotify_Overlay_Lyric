@@ -26,6 +26,7 @@ class LyricLine:
 class LyricsData:
     source: str
     lines: list[LyricLine] = field(default_factory=list)
+    retryable: bool = True
 
     @property
     def is_empty(self) -> bool:
