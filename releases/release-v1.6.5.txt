@@ -1,0 +1,15 @@
+# Lyricfy v1.6.5 Release Notes
+
+## Bug Fixes & Persistence Reliability
+
+- **Saved lyric & overlay text colors now apply reliably on restart:** Fixed a Qt 6 stylesheet polish regression introduced in v1.6.4 where saved Classic `Active lyric` and `Secondary text` colors visually reverted to default white (`#F4F4F4`) on startup until manually edited again.
+- **Prevented Settings from clobbering `Lyric lines` and `Track information`:** Guarded display preset and live preview handlers while loading Settings and blocked re-entrant combo box signals, so opening Settings and clicking **Save** or **Apply** no longer overwrites custom Floating/Card combinations (such as `Current + Next` or `Always`) back to `Single Line` / `On Track Change`.
+- **Fixed `Shift+C` lyric color toggle resetting back to white:** Initialized the remembered non-toggle lyric color at startup before Settings is opened, prevented `sync_external_preferences` from wiping it back to `#F4F4F4` while toggling, matched 6-digit and 8-digit hex colors via `QColor`, and added `OSError` handling when persisting shortcut toggles.
+- **Preserved disconnected monitor selections:** Settings now refreshes the monitor dropdown when opened and retains any saved `OVERLAY_PLACEMENT_SCREEN` that is currently disconnected instead of silently resetting it to `Current monitor` on Save.
+- **Completed per-tab Reset to defaults:** Resetting the **General** tab now also resets Settings theme, Placement, Monitor, and manual taskbar bounds; resetting **Appearance** now also resets Presentation mode (`Classic` / `Cinematic`).
+- **Hardened `.env` config persistence:** Writes to `.env` are now atomic (`mkstemp` + `fsync` + `os.replace`) with safe quoting for special characters (`#`, `$`, quotes), `load_dotenv(..., interpolate=False)`, and safe bounded integer parsing for `POLL_INTERVAL_MS`, `LYRIC_OFFSET_MS`, and `LYRIC_FONT_SIZE`.
+
+## Compatibility
+
+- Existing settings (`.env`), Spotify token cache, and local/downloaded `.lrc` files remain fully compatible without migration.
+- All Classic placements, Cinematic modes, shortcuts, and signed update verification keep their existing behavior.
