@@ -48,3 +48,29 @@ def test_missing_windows_cover_can_be_retried(monkeypatch):
     assert repository.get_cover(track) is None
     assert repository.get_cover(track) is None
     assert len(calls) == 2
+
+
+def test_download_rejects_non_image_html_response(monkeypatch):
+    from types import SimpleNamespace
+
+    repository = CoverArtRepository()
+    closed = []
+    html_response = SimpleNamespace(
+        headers={"Content-Length": "15"},
+        raise_for_status=lambda: None,
+        iter_content=lambda chunk_size: iter([b"<html>err</html>"]),
+        close=lambda: closed.append(True),
+    )
+    monkeypatch.setattr(repository._session, "get", lambda *a, **k: html_response)
+    assert repository._download_cover("https://example.test/cover.jpg") is None
+    assert closed == [True]
+
+    png_bytes = b"\x89PNG\r\n\x1a\n1234"
+    png_response = SimpleNamespace(
+        headers={"Content-Length": str(len(png_bytes))},
+        raise_for_status=lambda: None,
+        iter_content=lambda chunk_size: iter([png_bytes]),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(repository._session, "get", lambda *a, **k: png_response)
+    assert repository._download_cover("https://example.test/cover.png") == png_bytes
