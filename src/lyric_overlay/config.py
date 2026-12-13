@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -171,9 +172,9 @@ def load_config() -> AppConfig:
     # Prioritas utama adalah .env di folder runtime/app data.
     # Jika belum ada, fallback ke .env di base directory.
     if ENV_FILE.exists():
-        load_dotenv(ENV_FILE, override=True)
+        load_dotenv(ENV_FILE, override=True, interpolate=False)
     elif FALLBACK_ENV_FILE.exists():
-        load_dotenv(FALLBACK_ENV_FILE, override=True)
+        load_dotenv(FALLBACK_ENV_FILE, override=True, interpolate=False)
 
     # Semua nilai environment dikonversi ke AppConfig agar mudah dipakai modul lain.
     return AppConfig(
@@ -186,17 +187,17 @@ def load_config() -> AppConfig:
             "SPOTIFY_REDIRECT_URI",
             "http://127.0.0.1:8888/callback",
         ).strip(),
-        poll_interval_ms=int(os.getenv("POLL_INTERVAL_MS", "1000")),
+        poll_interval_ms=_parse_int(os.getenv("POLL_INTERVAL_MS"), default=1000, minimum=250, maximum=60000),
         lrclib_enabled=os.getenv("LRCLIB_ENABLED", "true").lower() == "true",
         auto_save_fetched_lrc=os.getenv("AUTO_SAVE_FETCHED_LRC", "true").lower() == "true",
-        lyric_offset_ms=int(os.getenv("LYRIC_OFFSET_MS", "0")),
+        lyric_offset_ms=_parse_int(os.getenv("LYRIC_OFFSET_MS"), default=0, minimum=-60000, maximum=60000),
         overlay_bg_color=os.getenv("OVERLAY_BG_COLOR", "#0A0A0AEB").strip() or "#0A0A0AEB",
         overlay_text_color=os.getenv("OVERLAY_TEXT_COLOR", "#F4F4F4").strip() or "#F4F4F4",
         lyric_text_color=os.getenv("LYRIC_TEXT_COLOR", "#F4F4F4").strip() or "#F4F4F4",
         lyric_glow_color=os.getenv("LYRIC_GLOW_COLOR", "#66CCFFFF").strip() or "#66CCFFFF",
         lyric_toggle_color=os.getenv("LYRIC_TOGGLE_COLOR", "#1A1A1A").strip() or "#1A1A1A",
         lyric_font_family=os.getenv("LYRIC_FONT_FAMILY", "Segoe UI").strip() or "Segoe UI",
-        lyric_font_size=int(os.getenv("LYRIC_FONT_SIZE", "11")),
+        lyric_font_size=_parse_int(os.getenv("LYRIC_FONT_SIZE"), default=11, minimum=8, maximum=48),
         text_alignment=_normalize_text_alignment(os.getenv("TEXT_ALIGNMENT", "left")),
         display_style=_normalize_display_style(os.getenv("DISPLAY_STYLE", CARD_DISPLAY_STYLE)),
         placement=_normalize_placement(os.getenv("OVERLAY_PLACEMENT", "free")),
@@ -319,33 +320,55 @@ def display_preset_values(preset: str) -> tuple[str, str, str] | None:
     return DISPLAY_PRESETS.get((preset or "").strip().lower())
 
 
+def _format_env_value(value: str) -> str:
+    clean = (value or "").replace("\r", " ").replace("\n", " ")
+    if not clean:
+        return ""
+    needs_quote = (
+        clean != clean.strip()
+        or clean[0] in ("'", '"')
+        or any(ch in clean for ch in ("#", "$", "'", '"'))
+    )
+    if not needs_quote:
+        return clean
+    escaped = clean.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _format_color_value(value: str) -> str:
+    clean = (value or "").strip().replace("\r", "").replace("\n", "")
+    if any(ch in clean for ch in (" ", "'", '"', "$")):
+        return _format_env_value(clean)
+    return clean
+
+
 def save_config(config: AppConfig) -> None:
-    # Simpan ulang seluruh konfigurasi ke format .env sederhana key=value.
+    # Simpan ulang seluruh konfigurasi ke format .env sederhana key=value secara atomik.
     lines = [
         f"PLAYBACK_SOURCE={_normalize_playback_source(config.playback_source)}",
-        f"SPOTIFY_CLIENT_ID={config.spotify_client_id}",
-        f"SPOTIFY_CLIENT_SECRET={config.spotify_client_secret}",
-        f"SPOTIFY_REDIRECT_URI={config.spotify_redirect_uri}",
-        f"POLL_INTERVAL_MS={config.poll_interval_ms}",
+        f"SPOTIFY_CLIENT_ID={_format_env_value(config.spotify_client_id)}",
+        f"SPOTIFY_CLIENT_SECRET={_format_env_value(config.spotify_client_secret)}",
+        f"SPOTIFY_REDIRECT_URI={_format_env_value(config.spotify_redirect_uri)}",
+        f"POLL_INTERVAL_MS={max(250, min(60000, config.poll_interval_ms))}",
         f"LRCLIB_ENABLED={'true' if config.lrclib_enabled else 'false'}",
         f"AUTO_SAVE_FETCHED_LRC={'true' if config.auto_save_fetched_lrc else 'false'}",
-        f"LYRIC_OFFSET_MS={config.lyric_offset_ms}",
-        f"OVERLAY_BG_COLOR={config.overlay_bg_color}",
-        f"OVERLAY_TEXT_COLOR={config.overlay_text_color}",
-        f"LYRIC_TEXT_COLOR={config.lyric_text_color}",
-        f"LYRIC_GLOW_COLOR={config.lyric_glow_color}",
-        f"LYRIC_TOGGLE_COLOR={config.lyric_toggle_color}",
-        f"LYRIC_FONT_FAMILY={config.lyric_font_family}",
-        f"LYRIC_FONT_SIZE={config.lyric_font_size}",
+        f"LYRIC_OFFSET_MS={max(-60000, min(60000, config.lyric_offset_ms))}",
+        f"OVERLAY_BG_COLOR={_format_color_value(config.overlay_bg_color)}",
+        f"OVERLAY_TEXT_COLOR={_format_color_value(config.overlay_text_color)}",
+        f"LYRIC_TEXT_COLOR={_format_color_value(config.lyric_text_color)}",
+        f"LYRIC_GLOW_COLOR={_format_color_value(config.lyric_glow_color)}",
+        f"LYRIC_TOGGLE_COLOR={_format_color_value(config.lyric_toggle_color)}",
+        f"LYRIC_FONT_FAMILY={_format_env_value(config.lyric_font_family)}",
+        f"LYRIC_FONT_SIZE={max(8, min(48, config.lyric_font_size))}",
         f"TEXT_ALIGNMENT={_normalize_text_alignment(config.text_alignment)}",
         f"DISPLAY_STYLE={_normalize_display_style(config.display_style)}",
         f"OVERLAY_PLACEMENT={_normalize_placement(config.placement)}",
-        f"OVERLAY_PLACEMENT_SCREEN={config.placement_screen}",
+        f"OVERLAY_PLACEMENT_SCREEN={_format_env_value(config.placement_screen)}",
         f"SETTINGS_THEME={normalize_theme(config.settings_theme)}",
         f"TASKBAR_MANUAL={str(config.taskbar_manual).lower()}",
-        f"TASKBAR_WIDTH={config.taskbar_width}",
-        f"TASKBAR_LEFT={config.taskbar_left}",
-        f"TASKBAR_BOTTOM={config.taskbar_bottom}",
+        f"TASKBAR_WIDTH={max(96, min(1200, config.taskbar_width))}",
+        f"TASKBAR_LEFT={max(0, min(8000, config.taskbar_left))}",
+        f"TASKBAR_BOTTOM={max(0, min(2000, config.taskbar_bottom))}",
         f"LYRIC_LINES={_normalize_lyric_lines(config.lyric_lines)}",
         f"TRACK_INFO_MODE={_normalize_track_info_mode(config.track_info_mode)}",
         f"SHOW_ALBUM_COVER={'true' if config.show_album_cover else 'false'}",
@@ -360,4 +383,16 @@ def save_config(config: AppConfig) -> None:
         f"CINEMATIC_ENABLED={'true' if config.cinematic_enabled else 'false'}",
         f"CINEMATIC_OPTIONS='{encode_options(config.cinematic_options)}'",
     ]
-    ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    payload = "\n".join(lines) + "\n"
+    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".env.", suffix=".tmp", dir=str(ENV_FILE.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, ENV_FILE)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
