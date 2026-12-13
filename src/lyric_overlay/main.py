@@ -254,7 +254,12 @@ def main() -> int:
 
     def toggle_color(updated):
         config = replace(controller.config, lyric_text_color=updated.lyric_text_color)
-        save_config(config)
+        try:
+            save_config(config)
+        except OSError as exc:
+            overlay.show_status(f"Could not save lyric color: {exc}")
+            overlay.load_config_values(controller.config)
+            return
         controller.config = config
         overlay.sync_external_preferences(lyric_text_color=config.lyric_text_color)
 

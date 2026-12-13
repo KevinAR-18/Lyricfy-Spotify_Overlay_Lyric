@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 from .animated_lyric import AnimatedLyricLabel, LyricTransitionLayer
 from .font_combobox import CompactFontComboBox
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QEvent, QEasingCurve, QPoint, QRect, QRectF, QSize, QPropertyAnimation, QTimer, Qt, Signal
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QEvent, QEasingCurve, QPoint, QRect, QRectF, QSignalBlocker, QSize, QPropertyAnimation, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImageReader, QPainter, QPainterPath, QPen, QPixmap, QKeySequence, QShortcut
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
@@ -392,6 +392,7 @@ class OverlayWindow(QWidget):
         self.close_button.clicked.connect(self.request_close)
 
         self.compact_label = AnimatedLyricLabel("Spotify is not playing")
+        self.compact_label.setObjectName("compactLyric")
         self.compact_label.setFont(QFont("Segoe UI Semibold", 11))
         self.compact_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.compact_label.setMinimumWidth(500)
@@ -450,9 +451,7 @@ class OverlayWindow(QWidget):
         self.placement_input.addItem("Top Dock", "top")
         self.placement_input.addItem("Taskbar Left (inside taskbar)", "taskbar_left")
         self.placement_screen_input = QComboBox()
-        self.placement_screen_input.addItem("Current monitor", "")
-        for screen in QApplication.screens():
-            self.placement_screen_input.addItem(screen.name(), screen.name())
+        self._refresh_placement_screen_options(self._placement_screen)
         self.lyric_lines_input = QComboBox()
         self.lyric_lines_input.addItem("Single Line", SINGLE_LYRIC_LINES)
         self.lyric_lines_input.addItem("Current + Next", CURRENT_NEXT_LYRIC_LINES)
@@ -597,6 +596,7 @@ class OverlayWindow(QWidget):
             if not next_lyric_color.isValid():
                 next_lyric_color = QColor("#F4F4F4")
             next_lyric_color.setAlpha(153)
+            self.ensurePolished()
             self.setStyleSheet(
                 f"""
                 QWidget#card {{
@@ -721,13 +721,13 @@ class OverlayWindow(QWidget):
                 """
             )
             self.compact_label.setObjectName("compactLyric")
-            self.compact_label.style().unpolish(self.compact_label)
-            self.compact_label.style().polish(self.compact_label)
-            self.track_title_label.style().unpolish(self.track_title_label)
-            self.track_title_label.style().polish(self.track_title_label)
+            for label in (self.compact_label, self.track_title_label, self.next_line_label, self.status_label):
+                label.style().unpolish(label)
+                label.style().polish(label)
 
         if self._settings_theme != self._applied_settings_theme:
             self._applied_settings_theme = self._settings_theme
+            self.settings_panel.ensurePolished()
             self.settings_panel.setStyleSheet(settings_stylesheet(self._settings_theme))
 
         if self._lyric_glow_color != self._applied_glow_color:
@@ -818,6 +818,11 @@ class OverlayWindow(QWidget):
         from .cinematic.preferences import normalize_options
         self._saved_config.cinematic_options = normalize_options(config.cinematic_options)
         self._playback_source = config.playback_source or WINDOWS_PLAYBACK_SOURCE
+        self._lyric_toggle_color = config.lyric_toggle_color or "#1A1A1A"
+        if not self._same_color(config.lyric_text_color, self._lyric_toggle_color):
+            self._last_non_toggle_lyric_color = config.lyric_text_color or self._DEFAULT_LYRIC_COLOR
+        elif not self._last_non_toggle_lyric_color or self._same_color(self._last_non_toggle_lyric_color, self._lyric_toggle_color):
+            self._last_non_toggle_lyric_color = self._DEFAULT_LYRIC_COLOR
         if not self._settings_built:
             self._show_settings_button = config.show_settings_button
             self._show_hide_button = config.show_hide_button
@@ -845,7 +850,7 @@ class OverlayWindow(QWidget):
         self._set_alignment_selection(self._text_alignment)
         self._set_combo_data(self.display_style_input, self._display_style)
         self._set_combo_data(self.placement_input, self._placement)
-        self._set_combo_data(self.placement_screen_input, self._placement_screen)
+        self._refresh_placement_screen_options(self._placement_screen)
         self.taskbar_manual_input.setChecked(config.taskbar_manual)
         self._set_combo_data(self.settings_theme_input, self._settings_theme)
         self.taskbar_width_input.setValue(config.taskbar_width)
@@ -859,11 +864,6 @@ class OverlayWindow(QWidget):
         self.lyric_color_input.setText(config.lyric_text_color)
         self.glow_color_input.setText(config.lyric_glow_color)
         self.toggle_color_input.setText(config.lyric_toggle_color)
-        self._lyric_toggle_color = config.lyric_toggle_color or "#1A1A1A"
-        if self._same_color(config.lyric_text_color, self._lyric_toggle_color):
-            self._last_non_toggle_lyric_color = self._DEFAULT_LYRIC_COLOR
-        else:
-            self._last_non_toggle_lyric_color = config.lyric_text_color or self._DEFAULT_LYRIC_COLOR
         self.auto_save_lrc_checkbox.setChecked(config.auto_save_fetched_lrc)
         self._show_album_cover = config.show_album_cover
         self._floating_cover_mode = config.floating_cover_mode or ALWAYS_FLOATING_COVER_MODE
@@ -1009,10 +1009,16 @@ class OverlayWindow(QWidget):
             return
         self._display_style, self._lyric_lines, self._track_info_mode = values
         if self._settings_built:
-            self._set_combo_data(self.display_style_input, self._display_style)
-            self._set_combo_data(self.lyric_lines_input, self._lyric_lines)
-            self._set_combo_data(self.track_info_mode_input, self._track_info_mode)
-            self._set_combo_data(self.display_preset_input, preset)
+            with (
+                QSignalBlocker(self.display_style_input),
+                QSignalBlocker(self.lyric_lines_input),
+                QSignalBlocker(self.track_info_mode_input),
+                QSignalBlocker(self.display_preset_input),
+            ):
+                self._set_combo_data(self.display_style_input, self._display_style)
+                self._set_combo_data(self.lyric_lines_input, self._lyric_lines)
+                self._set_combo_data(self.track_info_mode_input, self._track_info_mode)
+                self._set_combo_data(self.display_preset_input, preset)
         else:
             self._saved_config = replace(self._saved_config, display_style=values[0],
                                          lyric_lines=values[1], track_info_mode=values[2])
@@ -1168,6 +1174,7 @@ class OverlayWindow(QWidget):
     def _set_settings_expanded(self, expanded: bool) -> None:
         if expanded:
             self.ensure_settings()
+            self._refresh_placement_screen_options(self.placement_screen_input.currentData() or "")
         start = QRect(self.geometry())
         self._dock_animation.stop()
         self._resize_animation.stop()
@@ -1284,9 +1291,9 @@ class OverlayWindow(QWidget):
 
     def reset_settings_tab(self) -> None:
         fields = (
-            ("autostart_enabled", "autostart_start_hidden", "show_settings_button", "show_hide_button", "hover_buttons_enabled"),
+            ("settings_theme", "placement", "placement_screen", "taskbar_manual", "taskbar_width", "taskbar_left", "taskbar_bottom", "autostart_enabled", "autostart_start_hidden", "show_settings_button", "show_hide_button", "hover_buttons_enabled"),
             ("playback_source", "poll_interval_ms"),
-            ("display_style", "lyric_lines", "track_info_mode", "lyric_font_family", "lyric_font_size", "text_alignment", "overlay_bg_color", "overlay_text_color", "lyric_text_color", "lyric_glow_color", "lyric_toggle_color", "show_album_cover", "floating_cover_mode", "track_info_gap_px", "overlay_corner_radius"),
+            ("cinematic_enabled", "display_style", "lyric_lines", "track_info_mode", "lyric_font_family", "lyric_font_size", "text_alignment", "overlay_bg_color", "overlay_text_color", "lyric_text_color", "lyric_glow_color", "lyric_toggle_color", "show_album_cover", "floating_cover_mode", "track_info_gap_px", "overlay_corner_radius"),
             ("cinematic_options",),
             ("lyric_offset_ms", "lrclib_enabled", "auto_save_fetched_lrc"),
         )[self.settings_tabs.currentIndex()]
@@ -1299,6 +1306,9 @@ class OverlayWindow(QWidget):
         self.settings_edited()
 
     def apply_settings(self) -> bool:
+        if self._settings_built:
+            for spin in self.settings_panel.findChildren(QSpinBox):
+                spin.interpretText()
         config = self.current_form_config()
         if config.playback_source == SPOTIFY_API_PLAYBACK_SOURCE:
             parsed = urlparse(config.spotify_redirect_uri)
@@ -1508,7 +1518,13 @@ class OverlayWindow(QWidget):
 
     @staticmethod
     def _same_color(left: str, right: str) -> bool:
-        return (left or "").strip().upper() == (right or "").strip().upper()
+        left_text = (left or "").strip()
+        right_text = (right or "").strip()
+        left_color = QColor(left_text)
+        right_color = QColor(right_text)
+        if left_color.isValid() and right_color.isValid():
+            return left_color == right_color
+        return left_text.upper() == right_text.upper()
 
     def set_track(self, track: TrackInfo | None, lyrics_source: str = "") -> None:
         self.playback_status.setText("Connected — playing" if track and track.is_playing else "Connected — paused" if track else "Waiting for Spotify playback")
@@ -1778,19 +1794,48 @@ class OverlayWindow(QWidget):
                 combo.setCurrentIndex(index)
                 return
 
+    def _refresh_placement_screen_options(self, selected_screen: str) -> None:
+        selected = (selected_screen or "").strip()
+        screen_names = [screen.name() for screen in QApplication.screens()]
+        with QSignalBlocker(self.placement_screen_input):
+            self.placement_screen_input.clear()
+            self.placement_screen_input.addItem("Current monitor", "")
+            for name in screen_names:
+                self.placement_screen_input.addItem(name, name)
+            if selected and selected not in screen_names:
+                self.placement_screen_input.addItem(f"{selected} (disconnected)", selected)
+            self._set_combo_data(self.placement_screen_input, selected)
+
     def _apply_selected_display_preset(self) -> None:
+        if self._loading_settings:
+            return
         preset = self.display_preset_input.currentData()
         values = display_preset_values(preset)
         if values is None:
             return
         style, lyric_lines, track_info_mode = values
-        self._set_combo_data(self.display_style_input, style)
-        self._set_combo_data(self.lyric_lines_input, lyric_lines)
-        self._set_combo_data(self.track_info_mode_input, track_info_mode)
+        with (
+            QSignalBlocker(self.display_style_input),
+            QSignalBlocker(self.lyric_lines_input),
+            QSignalBlocker(self.track_info_mode_input),
+        ):
+            self._set_combo_data(self.display_style_input, style)
+            self._set_combo_data(self.lyric_lines_input, lyric_lines)
+            self._set_combo_data(self.track_info_mode_input, track_info_mode)
+        self._display_style = style
+        self._lyric_lines = lyric_lines
+        self._track_info_mode = track_info_mode
+        self._sync_overlay_buttons_ui()
+        self._refresh_compact_text()
+        self.update()
+        self.settings_edited()
 
     def _sync_custom_display_preset(self) -> None:
+        if self._loading_settings:
+            return
         config = self.current_form_config()
-        self._set_combo_data(self.display_preset_input, display_preset_for(config))
+        with QSignalBlocker(self.display_preset_input):
+            self._set_combo_data(self.display_preset_input, display_preset_for(config))
         self._display_style = config.display_style
         self._lyric_lines = config.lyric_lines
         self._track_info_mode = config.track_info_mode
@@ -1799,16 +1844,22 @@ class OverlayWindow(QWidget):
         self.update()
 
     def _preview_card_hover_controls(self, enabled: bool) -> None:
+        if self._loading_settings:
+            return
         self._hover_buttons_enabled = enabled
         self._sync_overlay_buttons_ui()
         self._apply_window_mode_if_needed()
         self.update()
 
     def _preview_overlay_corner_radius(self, radius: int) -> None:
+        if self._loading_settings:
+            return
         self._overlay_corner_radius = max(0, min(40, radius))
         self.update()
 
     def _preview_track_info_gap(self, gap_px: int) -> None:
+        if self._loading_settings:
+            return
         self._track_info_gap_px = max(0, min(24, gap_px))
         self._sync_compact_text_spacing()
         self._last_window_size = None
