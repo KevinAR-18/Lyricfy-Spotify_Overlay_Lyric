@@ -9,6 +9,13 @@
 - **Completed per-tab Reset to defaults:** Resetting the **General** tab now also resets Settings theme, Placement, Monitor, and manual taskbar bounds; resetting **Appearance** now also resets Presentation mode (`Classic` / `Cinematic`).
 - **Hardened `.env` config persistence:** Writes to `.env` are now atomic (`mkstemp` + `fsync` + `os.replace`) with safe quoting for special characters (`#`, `$`, quotes), `load_dotenv(..., interpolate=False)`, and safe bounded integer parsing for `POLL_INTERVAL_MS`, `LYRIC_OFFSET_MS`, and `LYRIC_FONT_SIZE`.
 
+## Album Cover Reliability
+
+- **Prevented album cover from disappearing mid-song:** Transient Windows media session timeouts and COM hiccups now keep the active track and artwork intact instead of clearing the cover, and minor `duration_ms` jitter (`0` or `±2s`) on the same track no longer triggers spurious track resets.
+- **Fixed thumbnail stream truncation & race conditions:** Windows SMTC thumbnails now read in a full multi-chunk loop within a bounded `1.0s` budget, reject truncated payloads, increment `_cover_request_id` on every fetch so late `None` results cannot overwrite loaded artwork, and schedule automatic retries if image decoding fails.
+- **Detected stale previous-track thumbnails & sped up retries:** Identical previous-track thumbnails are rejected immediately on album change (or re-verified shortly when album metadata matches/is empty) instead of being cached permanently under the new song, with faster progressive retry backoff (`0.5s -> 1s -> 2s -> 5s`).
+- **Validated HTTP cover responses:** Non-image HTTP responses are rejected before entering the URL cover cache.
+
 ## Compatibility
 
 - Existing settings (`.env`), Spotify token cache, and local/downloaded `.lrc` files remain fully compatible without migration.
