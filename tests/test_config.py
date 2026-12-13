@@ -141,3 +141,39 @@ class TestSaveLoadRoundTrip:
         monkeypatch.setattr(config_module, "FALLBACK_ENV_FILE", tmp_path / "missing.env")
         env_file.write_text("TRACK_INFO_GAP_PX=99\n", encoding="utf-8")
         assert config_module.load_config().track_info_gap_px == 24
+
+    def test_special_characters_and_colors_round_trip(self, tmp_path, monkeypatch):
+        env_file = tmp_path / "nested" / ".env"
+        monkeypatch.setattr(config_module, "ENV_FILE", env_file)
+        monkeypatch.setattr(config_module, "FALLBACK_ENV_FILE", tmp_path / "missing.env")
+
+        original = default_config()
+        original.spotify_client_secret = 'sec#ret $PATH "quote"'
+        original.lyric_font_family = "O'Brien #1"
+        original.placement_screen = r"\\.\DISPLAY1"
+        original.lyric_text_color = "#ff30afff"
+        original.overlay_text_color = "#FFFFFF"
+
+        config_module.save_config(original)
+        assert env_file.exists()
+        assert list(env_file.parent.glob("*.tmp")) == []
+
+        loaded = config_module.load_config()
+        assert loaded.spotify_client_secret == original.spotify_client_secret
+        assert loaded.lyric_font_family == original.lyric_font_family
+        assert loaded.placement_screen == original.placement_screen
+        assert loaded.lyric_text_color == "#ff30afff"
+        assert loaded.overlay_text_color == "#FFFFFF"
+
+    def test_corrupted_int_values_fall_back_safely(self, tmp_path, monkeypatch):
+        env_file = tmp_path / ".env"
+        monkeypatch.setattr(config_module, "ENV_FILE", env_file)
+        monkeypatch.setattr(config_module, "FALLBACK_ENV_FILE", tmp_path / "missing.env")
+        env_file.write_text(
+            "POLL_INTERVAL_MS=not-a-number\nLYRIC_OFFSET_MS=\nLYRIC_FONT_SIZE=abc\n",
+            encoding="utf-8",
+        )
+        loaded = config_module.load_config()
+        assert loaded.poll_interval_ms == 1000
+        assert loaded.lyric_offset_ms == 0
+        assert loaded.lyric_font_size == 11

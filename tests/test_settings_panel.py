@@ -286,3 +286,136 @@ def test_font_combobox_popup_width_matches_control(overlay):
     assert cinematic_popup.width() == cinematic_font_combo.width()
     assert cinematic_font_combo.view().width() == cinematic_font_combo.width()
     cinematic_font_combo.hidePopup()
+
+
+def test_saved_colors_apply_on_cold_startup_before_show():
+    from PySide6.QtGui import QPalette
+
+    app = create_application()
+    window = OverlayWindow()
+    config = replace(default_config(), overlay_text_color="#00ff88", lyric_text_color="#ff30afff")
+    try:
+        window.load_config_values(config)
+        window.show()
+        app.processEvents()
+        assert window.compact_label.palette().color(QPalette.ColorRole.WindowText) == QColor("#ff30afff")
+        assert window.track_title_label.palette().color(QPalette.ColorRole.WindowText) == QColor("#ff30afff")
+        assert window.status_label.palette().color(QPalette.ColorRole.WindowText) == QColor("#00ff88")
+        expected_next = QColor("#00ff88")
+        expected_next.setAlpha(153)
+        assert window.next_line_label.palette().color(QPalette.ColorRole.WindowText) == expected_next
+
+        # Re-loading the same config after show (as coordinator.reconnect() does) keeps saved colors.
+        window.load_config_values(config)
+        app.processEvents()
+        assert window.compact_label.palette().color(QPalette.ColorRole.WindowText) == QColor("#ff30afff")
+    finally:
+        window.allow_exit()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_opening_settings_preserves_custom_display_and_preset_selection(overlay):
+    saved = []
+    overlay.save_requested.connect(lambda cfg: (saved.append(cfg), overlay.load_config_values(cfg)))
+    custom = replace(
+        default_config(),
+        display_style="floating",
+        lyric_lines="current_next",
+        track_info_mode="always",
+    )
+    overlay.load_config_values(custom)
+    overlay.toggle_settings()
+    assert not overlay.apply_button.isEnabled()
+    assert overlay.current_form_config().lyric_lines == "current_next"
+    assert overlay.current_form_config().track_info_mode == "always"
+
+    # Saving an unrelated edit must not overwrite lyric_lines or track_info_mode.
+    overlay.lyric_color_input.setText("#ff30afff")
+    assert overlay.apply_settings()
+    assert saved[-1].lyric_lines == "current_next"
+    assert saved[-1].track_info_mode == "always"
+    assert saved[-1].lyric_text_color == "#ff30afff"
+
+    # Selecting a preset updates all three controls cleanly without jumping back to custom.
+    idx = overlay.display_preset_input.findData("floating_minimal")
+    overlay.display_preset_input.setCurrentIndex(idx)
+    assert overlay.display_preset_input.currentData() == "floating_minimal"
+    assert overlay.display_style_input.currentData() == "floating"
+    assert overlay.lyric_lines_input.currentData() == "single"
+    assert overlay.track_info_mode_input.currentData() == "never"
+    assert overlay.apply_button.isEnabled()
+
+
+def test_shift_c_color_toggle_preserves_saved_blue_color():
+    app = create_application()
+    window = OverlayWindow()
+    config = replace(default_config(), lyric_text_color="#ff30afff", lyric_toggle_color="#1A1A1A")
+    toggled = []
+
+    def on_toggle(updated):
+        toggled.append(updated.lyric_text_color)
+        window.sync_external_preferences(lyric_text_color=updated.lyric_text_color)
+
+    window.lyric_color_toggle_requested.connect(on_toggle)
+    try:
+        assert OverlayWindow._same_color("#ff30afff", "#30AFFF")
+        # 1. Before settings are ever built (cold startup).
+        window.load_config_values(config)
+        window.toggle_lyric_color_shortcut()
+        assert QColor(toggled[-1]) == QColor("#1A1A1A")
+        window.toggle_lyric_color_shortcut()
+        assert QColor(toggled[-1]) == QColor("#ff30afff")
+
+        # 2. After settings have been built.
+        window.ensure_settings()
+        window.toggle_lyric_color_shortcut()
+        assert QColor(toggled[-1]) == QColor("#1A1A1A")
+        window.toggle_lyric_color_shortcut()
+        assert QColor(toggled[-1]) == QColor("#ff30afff")
+    finally:
+        window.allow_exit()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_disconnected_placement_screen_is_preserved_across_settings_save(overlay):
+    saved = []
+    overlay.save_requested.connect(lambda cfg: (saved.append(cfg), overlay.load_config_values(cfg)))
+    config = replace(default_config(), placement="taskbar_left", placement_screen="DISCONNECTED_MONITOR")
+    overlay.load_config_values(config)
+    overlay.toggle_settings()
+    assert not overlay.apply_button.isEnabled()
+    assert overlay.current_form_config().placement_screen == "DISCONNECTED_MONITOR"
+
+    overlay.lyric_color_input.setText("#ff30afff")
+    assert overlay.apply_settings()
+    assert saved[-1].placement_screen == "DISCONNECTED_MONITOR"
+
+
+def test_reset_general_and_appearance_tabs_reset_all_tab_fields(overlay):
+    overlay.toggle_settings()
+    overlay.settings_theme_input.setCurrentIndex(overlay.settings_theme_input.findData("light"))
+    overlay.placement_input.setCurrentIndex(overlay.placement_input.findData("top"))
+    overlay.taskbar_manual_input.setChecked(True)
+    overlay.taskbar_width_input.setValue(320)
+    overlay.presentation_buttons[True].setChecked(True)
+    overlay.lyric_color_input.setText("#ff30afff")
+
+    overlay.settings_tabs.setCurrentIndex(0)
+    overlay.reset_settings_tab()
+    general_reset = overlay.current_form_config()
+    assert general_reset.settings_theme == "midnight"
+    assert general_reset.placement == "free"
+    assert general_reset.taskbar_manual is False
+    assert general_reset.taskbar_width == 620
+    assert general_reset.cinematic_enabled is True
+    assert general_reset.lyric_text_color == "#ff30afff"
+
+    overlay.settings_tabs.setCurrentIndex(2)
+    overlay.reset_settings_tab()
+    appearance_reset = overlay.current_form_config()
+    assert appearance_reset.cinematic_enabled is False
+    assert appearance_reset.lyric_text_color == "#F4F4F4"

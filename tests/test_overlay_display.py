@@ -374,6 +374,12 @@ def test_custom_display_selection():
     overlay.load_config_values(config)
     overlay.ensure_settings()
     assert overlay.display_preset_input.currentData() == "custom"
+    assert overlay.display_style_input.currentData() == "floating"
+    assert overlay.lyric_lines_input.currentData() == "current_next"
+    assert overlay.track_info_mode_input.currentData() == "always"
+    assert overlay.current_form_config().lyric_lines == "current_next"
+    assert overlay.current_form_config().track_info_mode == "always"
+    assert not overlay.apply_button.isEnabled()
 
 
 def test_card_hover_checkbox_previews_without_save():
