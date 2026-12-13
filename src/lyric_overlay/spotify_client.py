@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -20,6 +21,10 @@ WINDOWS_MEDIA_TRANSIENT_WINERRORS = {-2147418110, -214741810}
 MAX_WINDOWS_COVER_BYTES = 8 * 1024 * 1024
 
 
+class TransientPlaybackError(RuntimeError):
+    """Temporary media-session timeout or COM hiccup; caller should keep last state."""
+
+
 def stable_windows_track_id(source_app: str, artist: str, title: str, duration_ms: int) -> str:
     normalized_artist = " ".join(artist.casefold().split())
     normalized_title = " ".join(title.casefold().split())
@@ -34,6 +39,11 @@ class PlaybackClient(Protocol):
 
 class WindowsMediaSpotifyClient:
     _data_reader_class = None
+    _COVER_RETRY_DELAYS = (0.5, 1.0, 2.0, 5.0)
+    _COVER_VERIFY_DELAY_SECONDS = 1.2
+    _COVER_VERIFY_CHECKS = 2
+    _THUMBNAIL_READ_TIMEOUT_SECONDS = 1.0
+    _DURATION_JITTER_MS = 2000
 
     def __init__(self) -> None:
         try:
@@ -50,10 +60,17 @@ class WindowsMediaSpotifyClient:
         self._playback_status = GlobalSystemMediaTransportControlsSessionPlaybackStatus
         self._cover_cache = ByteCache()
         self._cover_retry_at: OrderedDict[str, float] = OrderedDict()
+        self._cover_retry_count: OrderedDict[str, int] = OrderedDict()
         self._artwork_enabled = True
         self._loop: asyncio.AbstractEventLoop | None = None
         self._manager = None
         self._manager_key: tuple[object, int] | None = None
+        self._last_track_identity: tuple[str, str, str] | None = None
+        self._last_track_duration_ms: int = 0
+        self._last_cover_track_id: str | None = None
+        self._last_cover_album: str = ""
+        self._last_cover_digest: bytes | None = None
+        self._pending_cover: tuple[str, bytes, bytes, float, int] | None = None
 
     def set_artwork_enabled(self, enabled: bool) -> None:
         # Caches are mutated only by the polling thread.
@@ -74,15 +91,15 @@ class WindowsMediaSpotifyClient:
             return self._loop.run_until_complete(
                 asyncio.wait_for(self._get_current_track_async(), timeout=2.0)
             )
-        except (TimeoutError, asyncio.TimeoutError):
+        except (TimeoutError, asyncio.TimeoutError) as exc:
             self._manager = None
             self._manager_key = None
-            return None
+            raise TransientPlaybackError("Windows media session timed out.") from exc
         except OSError as exc:
             self._manager = None
             self._manager_key = None
             if getattr(exc, "winerror", None) in WINDOWS_MEDIA_TRANSIENT_WINERRORS:
-                return None
+                raise TransientPlaybackError(str(exc)) from exc
             raise
 
     async def _get_current_track_async(self) -> TrackInfo | None:
@@ -120,32 +137,35 @@ class WindowsMediaSpotifyClient:
             0,
         )
         source_app = (session.source_app_user_model_id or "").strip() or "Spotify.exe"
+        identity = (
+            source_app,
+            " ".join(artist.casefold().split()),
+            " ".join(title.casefold().split()),
+        )
+        if identity == self._last_track_identity and self._last_track_duration_ms > 0:
+            if duration_ms == 0 or abs(duration_ms - self._last_track_duration_ms) <= self._DURATION_JITTER_MS:
+                duration_ms = self._last_track_duration_ms
+        self._last_track_identity = identity
+        self._last_track_duration_ms = duration_ms if duration_ms > 0 else 0
+
+        album = (media.album_title or "").strip()
         track_id = stable_windows_track_id(
             source_app=source_app,
             artist=artist,
             title=title,
             duration_ms=duration_ms,
         )
-        if not self._artwork_enabled:
-            self._cover_cache.clear()
-            self._cover_retry_at.clear()
-        cover_data = self._cover_cache.get(track_id) if self._artwork_enabled else None
-        if self._artwork_enabled and cover_data is None and time.monotonic() >= self._cover_retry_at.get(track_id, 0.0):
-            cover_data = await self._read_thumbnail_bytes(getattr(media, "thumbnail", None))
-            if cover_data:
-                self._cover_cache[track_id] = cover_data
-                self._cover_retry_at.pop(track_id, None)
-            else:
-                self._cover_retry_at[track_id] = time.monotonic() + 5.0
-                self._cover_retry_at.move_to_end(track_id)
-                while len(self._cover_retry_at) > 8:
-                    self._cover_retry_at.popitem(last=False)
+        cover_data = await self._resolve_windows_cover(
+            track_id=track_id,
+            album=album,
+            thumbnail=getattr(media, "thumbnail", None),
+        )
 
         return TrackInfo(
             track_id=track_id,
             title=title,
             artist=artist or "Unknown artist",
-            album=(media.album_title or "").strip(),
+            album=album,
             duration_ms=duration_ms,
             progress_ms=min(progress_ms, duration_ms) if duration_ms > 0 else progress_ms,
             is_playing=is_playing,
@@ -153,11 +173,130 @@ class WindowsMediaSpotifyClient:
             cover_data=cover_data,
         )
 
+    def _clear_artwork_state(self) -> None:
+        self._cover_cache.clear()
+        self._cover_retry_at.clear()
+        self._cover_retry_count.clear()
+        self._pending_cover = None
+        self._last_cover_track_id = None
+        self._last_cover_album = ""
+        self._last_cover_digest = None
+
+    def _schedule_cover_retry(self, track_id: str, *, now: float) -> None:
+        attempts = self._cover_retry_count.get(track_id, 0)
+        delay = self._COVER_RETRY_DELAYS[min(attempts, len(self._COVER_RETRY_DELAYS) - 1)]
+        self._cover_retry_count[track_id] = attempts + 1
+        self._cover_retry_count.move_to_end(track_id)
+        while len(self._cover_retry_count) > 8:
+            self._cover_retry_count.popitem(last=False)
+        self._cover_retry_at[track_id] = now + delay
+        self._cover_retry_at.move_to_end(track_id)
+        while len(self._cover_retry_at) > 8:
+            self._cover_retry_at.popitem(last=False)
+
+    def _remember_confirmed_cover(self, track_id: str, album: str, data: bytes, digest: bytes) -> None:
+        self._cover_cache[track_id] = data
+        self._cover_retry_at.pop(track_id, None)
+        self._cover_retry_count.pop(track_id, None)
+        self._pending_cover = None
+        self._last_cover_track_id = track_id
+        self._last_cover_album = album
+        self._last_cover_digest = digest
+
+    async def _resolve_windows_cover(self, *, track_id: str, album: str, thumbnail) -> bytes | None:
+        if not self._artwork_enabled:
+            self._clear_artwork_state()
+            return None
+
+        now = time.monotonic()
+        cached = self._cover_cache.get(track_id)
+        if cached is not None:
+            self._pending_cover = None
+            self._last_cover_track_id = track_id
+            self._last_cover_album = album
+            self._last_cover_digest = hashlib.sha256(cached).digest()
+            return cached
+
+        if self._pending_cover is not None and self._pending_cover[0] != track_id:
+            self._pending_cover = None
+
+        if self._pending_cover is not None:
+            _, pending_data, pending_digest, next_check_at, checks_remaining = self._pending_cover
+            if now < next_check_at:
+                return pending_data
+            fresh = await self._read_thumbnail_bytes(thumbnail)
+            if fresh:
+                fresh_digest = hashlib.sha256(fresh).digest()
+                if fresh_digest != pending_digest:
+                    self._remember_confirmed_cover(track_id, album, fresh, fresh_digest)
+                    return fresh
+                if checks_remaining <= 1:
+                    self._remember_confirmed_cover(track_id, album, fresh, fresh_digest)
+                    return fresh
+                self._pending_cover = (
+                    track_id,
+                    pending_data,
+                    pending_digest,
+                    now + self._COVER_VERIFY_DELAY_SECONDS,
+                    checks_remaining - 1,
+                )
+                return pending_data
+            if checks_remaining <= 1:
+                self._pending_cover = None
+                self._schedule_cover_retry(track_id, now=now)
+                return pending_data
+            self._pending_cover = (
+                track_id,
+                pending_data,
+                pending_digest,
+                now + self._COVER_VERIFY_DELAY_SECONDS,
+                checks_remaining - 1,
+            )
+            return pending_data
+
+        if now < self._cover_retry_at.get(track_id, 0.0):
+            return None
+
+        read_bytes = await self._read_thumbnail_bytes(thumbnail)
+        if not read_bytes:
+            self._schedule_cover_retry(track_id, now=now)
+            return None
+
+        digest = hashlib.sha256(read_bytes).digest()
+        same_as_prev_track = (
+            self._last_cover_digest is not None
+            and self._last_cover_track_id is not None
+            and self._last_cover_track_id != track_id
+            and digest == self._last_cover_digest
+        )
+        if same_as_prev_track:
+            album_norm = album.casefold()
+            prev_album_norm = self._last_cover_album.casefold()
+            if album_norm and prev_album_norm and album_norm != prev_album_norm:
+                # Spotify updated title/album before updating the SMTC thumbnail.
+                self._schedule_cover_retry(track_id, now=now)
+                return None
+            # Same album or missing album metadata: show tentatively and verify shortly.
+            self._cover_retry_at.pop(track_id, None)
+            self._cover_retry_count.pop(track_id, None)
+            self._pending_cover = (
+                track_id,
+                read_bytes,
+                digest,
+                now + self._COVER_VERIFY_DELAY_SECONDS,
+                self._COVER_VERIFY_CHECKS,
+            )
+            return read_bytes
+
+        self._remember_confirmed_cover(track_id, album, read_bytes, digest)
+        return read_bytes
+
     @classmethod
     async def _read_thumbnail_bytes(cls, thumbnail) -> bytes | None:
         if thumbnail is None:
             return None
         stream = reader = input_stream = None
+        deadline = time.monotonic() + cls._THUMBNAIL_READ_TIMEOUT_SECONDS
         try:
             data_reader = cls._data_reader_class
             if data_reader is None:
@@ -166,26 +305,40 @@ class WindowsMediaSpotifyClient:
                 cls._data_reader_class = DataReader
                 data_reader = DataReader
 
-            stream = await asyncio.wait_for(thumbnail.open_read_async(), timeout=2.0)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            stream = await asyncio.wait_for(thumbnail.open_read_async(), timeout=remaining)
             size = int(stream.size)
             if size <= 0 or size > MAX_WINDOWS_COVER_BYTES:
                 return None
             input_stream = stream.get_input_stream_at(0)
             reader = data_reader(input_stream)
-            loaded = await asyncio.wait_for(reader.load_async(size), timeout=2.0)
-            if loaded <= 0:
+            chunks: list[bytes] = []
+            total = 0
+            while total < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                loaded = int(await asyncio.wait_for(reader.load_async(size - total), timeout=remaining))
+                if loaded <= 0:
+                    break
+                output = bytearray(loaded)
+                reader.read_bytes(output)
+                chunks.append(bytes(output))
+                total += loaded
+            if total != size:
                 return None
-            output = bytearray(loaded)
-            reader.read_bytes(output)
-            data = bytes(output)
+            data = b"".join(chunks)
             return data or None
         except (AttributeError, OSError, RuntimeError, ValueError, TimeoutError, asyncio.TimeoutError):
             return None
         finally:
             for resource in (reader, input_stream, stream):
-                if resource is not None:
+                close = getattr(resource, "close", None)
+                if close is not None:
                     try:
-                        resource.close()
+                        close()
                     except (OSError, RuntimeError):
                         pass
 

@@ -13,7 +13,7 @@ from .cover_art import CoverArtRepository
 from .lyrics import LyricsRepository
 from .models import LyricsData, TrackInfo
 from .overlay import OverlayWindow
-from .spotify_client import PlaybackClient
+from .spotify_client import PlaybackClient, TransientPlaybackError
 from .sync_engine import SyncEngine
 
 
@@ -72,7 +72,7 @@ class PlaybackWorker(QObject):
                     pass
 
     def _is_transient_error(self, exc: Exception) -> bool:
-        return getattr(exc, "winerror", None) in self._TRANSIENT_WINERRORS
+        return isinstance(exc, TransientPlaybackError) or getattr(exc, "winerror", None) in self._TRANSIENT_WINERRORS
 
 
 class LatestRequestWorker(QObject):
@@ -180,6 +180,7 @@ class AppController(QObject):
     _RENDER_WAKE_CUSHION_MS = 5
     _MAX_LYRICS_RETRIES = 3
     _LYRICS_RETRY_DELAY_SECONDS = 4.0
+    _COVER_RETRY_DELAYS = (1.0, 2.0, 5.0)
     _FETCHING_LYRICS_STATUS = "Fetching lyrics..."
 
     def __init__(
@@ -217,6 +218,8 @@ class AppController(QObject):
         self._lyrics_retry_due_at = 0.0
         self._cover_request_id = 0
         self._cover_retry_due_at = 0.0
+        self._cover_retry_count = 0
+        self._cover_loaded_track_id: str | None = None
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
         self._render_timer.setInterval(self._RENDER_INTERVAL_MS)
@@ -280,6 +283,8 @@ class AppController(QObject):
         self._lyrics_retry_due_at = 0.0
         self._cover_request_id += 1
         self._cover_retry_due_at = 0.0
+        self._cover_retry_count = 0
+        self._cover_loaded_track_id = None
         self.sync_engine.set_lyrics(LyricsData(source="none", lines=[]))
         self._render_current_state()
         self.overlay.load_config_values(config)
@@ -316,6 +321,8 @@ class AppController(QObject):
             self._lyrics_retry_due_at = 0.0
             self._cover_request_id += 1
             self._cover_retry_due_at = 0.0
+            self._cover_retry_count = 0
+            self._cover_loaded_track_id = None
             was_empty = self._last_overlay_track_key == ("none",)
             self.snapshot = PlaybackSnapshot(track=None, lyrics=LyricsData(source="none", lines=[]))
             self.sync_engine.set_lyrics(self.snapshot.lyrics)
@@ -338,16 +345,21 @@ class AppController(QObject):
             self.snapshot = PlaybackSnapshot(track=track, lyrics=LyricsData(source="none", lines=[]))
             self._cover_request_id += 1
             self._cover_retry_due_at = 0.0
+            self._cover_retry_count = 0
+            self._cover_loaded_track_id = None
             self.overlay.set_album_cover(None)
             if self._needs_cover():
                 self._request_album_cover(track)
             self._request_lyrics(track)
         else:
-            artwork_arrived = bool(track.cover_data) and not self.snapshot.track.cover_data
+            artwork_updated = bool(track.cover_data) and track.cover_data != self.snapshot.track.cover_data
             self.snapshot.track = track
             self._retry_lyrics_if_needed(track)
-            if self._needs_cover() and self._cover_retry_due_at and (artwork_arrived or time.monotonic() >= self._cover_retry_due_at):
-                self._request_album_cover(track)
+            if self._needs_cover():
+                if artwork_updated:
+                    self._request_album_cover(track)
+                elif self._cover_retry_due_at and time.monotonic() >= self._cover_retry_due_at:
+                    self._request_album_cover(track)
 
         self._last_track_refresh_at = time.monotonic()
         lyrics_source = self.snapshot.lyrics.source if self.snapshot.lyrics else ""
@@ -379,6 +391,8 @@ class AppController(QObject):
         self.cover_worker.cancel_pending()
         self._cover_request_id += 1
         self._cover_retry_due_at = 0.0
+        self._cover_retry_count = 0
+        self._cover_loaded_track_id = None
         self.overlay.set_album_cover(None)
         self.cinematic_artwork.emit(None)
         track = self.snapshot.track
@@ -396,8 +410,15 @@ class AppController(QObject):
             setter(self._needs_cover())
 
     def _request_album_cover(self, track: TrackInfo) -> None:
+        self._cover_request_id += 1
         self._cover_retry_due_at = float("inf")
         self.cover_worker.fetch(track, self._cover_request_id)
+
+    def _schedule_cover_retry(self) -> None:
+        count = getattr(self, "_cover_retry_count", 0)
+        delay = self._COVER_RETRY_DELAYS[min(count, len(self._COVER_RETRY_DELAYS) - 1)]
+        self._cover_retry_count = count + 1
+        self._cover_retry_due_at = time.monotonic() + delay
 
     def _apply_fetched_cover(self, track_id: str, data: bytes | None, request_id: int) -> None:
         track = self.snapshot.track
@@ -405,8 +426,24 @@ class AppController(QObject):
             return
         if not self._needs_cover():
             return
-        self._cover_retry_due_at = 0.0 if data else time.monotonic() + 5.0
-        self.overlay.set_album_cover(data if self.config.show_album_cover else None)
+        loaded_track_id = getattr(self, "_cover_loaded_track_id", None)
+        if not data:
+            if loaded_track_id == track_id:
+                self._cover_retry_due_at = 0.0
+                return
+            self._schedule_cover_retry()
+            self.overlay.set_album_cover(None)
+            self.cinematic_artwork.emit(None)
+            return
+        overlay_result = self.overlay.set_album_cover(data if self.config.show_album_cover else None)
+        if self.config.show_album_cover and overlay_result is False:
+            if loaded_track_id != track_id:
+                self._schedule_cover_retry()
+                self.cinematic_artwork.emit(None)
+            return
+        self._cover_retry_due_at = 0.0
+        self._cover_retry_count = 0
+        self._cover_loaded_track_id = track_id
         self.cinematic_artwork.emit(data)
 
     def show_error(self, message: str) -> None:

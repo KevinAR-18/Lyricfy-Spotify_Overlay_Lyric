@@ -14,6 +14,19 @@ MAX_COVER_BYTES = 8 * 1024 * 1024
 COVER_TIMEOUT_SECONDS = 5
 
 
+def _is_supported_image_bytes(data: bytes) -> bool:
+    if len(data) < 4:
+        return False
+    return (
+        data.startswith(b"\x89PNG\r\n\x1a\n")
+        or data.startswith(b"\xff\xd8\xff")
+        or data.startswith((b"GIF87a", b"GIF89a"))
+        or data.startswith(b"BM")
+        or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+        or data.startswith((b"\x00\x00\x01\x00", b"II*\x00", b"MM\x00*"))
+    )
+
+
 class CoverArtRepository:
     def __init__(self, max_entries: int = 8, max_bytes: int = 8 * 1024 * 1024) -> None:
         self.max_entries = max(1, max_entries)
@@ -85,6 +98,6 @@ class CoverArtRepository:
         finally:
             if response is not None:
                 response.close()
-        if not content or len(content) > MAX_COVER_BYTES:
+        if not content or len(content) > MAX_COVER_BYTES or not _is_supported_image_bytes(content):
             return None
         return content

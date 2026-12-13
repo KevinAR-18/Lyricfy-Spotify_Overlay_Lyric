@@ -1029,7 +1029,7 @@ class OverlayWindow(QWidget):
         self._apply_window_mode()
         self.update()
 
-    def set_album_cover(self, data: bytes | None) -> None:
+    def set_album_cover(self, data: bytes | None) -> bool:
         self._album_cover_source = None
         self._rounded_cover_cache = None
         self._cover_ui_state = None
@@ -1048,6 +1048,7 @@ class OverlayWindow(QWidget):
                 self._album_cover_source = QPixmap.fromImage(image)
             buffer.close()
         self._sync_album_cover_ui()
+        return self._album_cover_source is not None
 
     def _sync_album_cover_ui(self) -> None:
         floating_visible = self._display_style == FLOATING_DISPLAY_STYLE and (
