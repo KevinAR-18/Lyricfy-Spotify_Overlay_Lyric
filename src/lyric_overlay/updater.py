@@ -5,13 +5,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QMessageBox
 
 from . import __version__
@@ -23,6 +26,9 @@ RELEASES_URL = f"https://github.com/{REPOSITORY}/releases/latest"
 MANIFEST_NAME = "update-manifest.json"
 SIGNATURE_NAME = "update-manifest.sig"
 MAX_INSTALLER_SIZE = 300 * 1024 * 1024
+DOWNLOAD_FOLDER_PREFIX = "lyricfy-update-"
+OLD_DOWNLOAD_SECONDS = 24 * 60 * 60
+SHUTDOWN_WAIT_SECONDS = 2.0
 
 
 class UpdateError(Exception):
@@ -92,9 +98,20 @@ def find_update(current_version=__version__):
     return {"version": tag, "url": _asset(release, name), "sha256": digest, "name": name}
 
 
-def download_installer(update):
+def remove_old_downloads():
+    # Recent folders may still be in use by a running installer.
+    cutoff = time.time() - OLD_DOWNLOAD_SECONDS
+    for folder in Path(tempfile.gettempdir()).glob(f"{DOWNLOAD_FOLDER_PREFIX}*"):
+        try:
+            if folder.is_dir() and folder.stat().st_mtime < cutoff:
+                shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def download_installer(update, cancelled=None):
     # Keep the installer outside the application directory so Windows can replace it.
-    folder = Path(tempfile.mkdtemp(prefix="lyricfy-update-"))
+    folder = Path(tempfile.mkdtemp(prefix=DOWNLOAD_FOLDER_PREFIX))
     target = folder / update["name"]
     try:
         digest = hashlib.sha256()
@@ -103,6 +120,8 @@ def download_installer(update):
             response.raise_for_status()
             with target.open("xb") as file:
                 for chunk in response.iter_content(1024 * 128):
+                    if cancelled is not None and cancelled.is_set():
+                        raise UpdateError("Download cancelled")
                     size += len(chunk)
                     if size > MAX_INSTALLER_SIZE:
                         raise UpdateError("Installer exceeds size limit")
@@ -117,44 +136,53 @@ def download_installer(update):
         raise
 
 
-class WorkerSignals(QObject):
-    finished = Signal(object, object)
-
-
-class Worker(QRunnable):
-    def __init__(self, operation):
-        super().__init__()
-        self.operation = operation
-        self.signals = WorkerSignals()
-
-    def run(self):
-        try:
-            self.signals.finished.emit(self.operation(), None)
-        except Exception as exc:
-            self.signals.finished.emit(None, str(exc))
+def _check_for_update():
+    remove_old_downloads()
+    return find_update()
 
 
 class UpdateCoordinator(QObject):
+    _finished = Signal(object, object, object)
+
     def __init__(self, quit_callback, parent=None):
         super().__init__(parent)
         self.quit_callback = quit_callback
         self.busy = False
-        self.pool = QThreadPool(self)
-        self.pool.setMaxThreadCount(1)
-        self.worker = None
+        self._cancelled = threading.Event()
+        self._thread = None
+        self._finished.connect(self._deliver)
 
     def _run(self, operation, callback):
         self.busy = True
-        self.worker = Worker(operation)
-        self.worker.signals.finished.connect(callback)
-        self.pool.start(self.worker)
+        # A daemon thread cannot keep the process alive on a stalled connection.
+        self._thread = threading.Thread(target=self._work, args=(operation, callback), daemon=True)
+        self._thread.start()
+
+    def _work(self, operation, callback):
+        result = error = None
+        try:
+            result = operation()
+        except Exception as exc:
+            error = str(exc)
+        if not self._cancelled.is_set():
+            self._finished.emit(callback, result, error)
+
+    def _deliver(self, callback, result, error):
+        if not self._cancelled.is_set():
+            callback(result, error)
+
+    def shutdown(self):
+        """Cancel a running download and give it a moment to delete its partial file."""
+        self._cancelled.set()
+        if self._thread is not None:
+            self._thread.join(SHUTDOWN_WAIT_SECONDS)
 
     def check(self, manual=False):
         if self.busy:
             if manual:
                 QMessageBox.information(None, "Lyricfy Update", "An update check or download is already in progress.")
             return
-        self._run(find_update, lambda update, error: self._checked(update, error, manual))
+        self._run(_check_for_update, lambda update, error: self._checked(update, error, manual))
 
     def _checked(self, update, error, manual):
         self.busy = False
@@ -168,7 +196,7 @@ class UpdateCoordinator(QObject):
             return
         answer = QMessageBox.question(None, "Lyricfy Update", f"Lyricfy {update['version']} is available. Download and start the installer?\n\nLyricfy will close before installation. Windows may ask for permission.", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if answer == QMessageBox.StandardButton.Yes:
-            self._run(lambda: download_installer(update), self._downloaded)
+            self._run(lambda: download_installer(update, self._cancelled), self._downloaded)
 
     def _downloaded(self, path, error):
         self.busy = False

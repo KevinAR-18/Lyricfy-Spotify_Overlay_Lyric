@@ -24,6 +24,7 @@ from lyric_overlay.config import (
 )
 from lyric_overlay.lyrics import LyricsRepository
 from lyric_overlay.overlay import OverlayWindow, create_application
+from lyric_overlay.single_instance import SingleInstance
 from lyric_overlay.spotify_client import PlaybackClient, create_playback_client
 
 APP_NAME = "Lyricfy"
@@ -106,6 +107,8 @@ class SettingsCoordinator:
         self.cinematic.sync_config(config)
         self.controller.lyrics_repository.set_lrclib_enabled(config.lrclib_enabled)
         self.controller.lyrics_repository.set_auto_save_fetched_lrc(config.auto_save_fetched_lrc)
+        if config.lrclib_enabled and not old.lrclib_enabled:
+            self.controller.refetch_missing_lyrics()
         self.controller.refresh_album_cover()
         self.overlay.settings_feedback.setText("Settings saved")
         if reconnect:
@@ -121,7 +124,12 @@ class SettingsCoordinator:
         config = self.controller.config
         self.overlay.playback_status.setText("Connecting to playback…")
         client, error = build_playback_client(config)
-        self.controller.reconnect(client, config, unavailable_message=error)
+        self.controller.reconnect(
+            client,
+            config,
+            unavailable_message=error,
+            start_polling=self.cinematic.is_visible(),
+        )
         self.overlay.playback_status.setText(error or "Playback client ready — waiting for Spotify playback")
 
 
@@ -198,6 +206,11 @@ def main() -> int:
     if "--cinematic-demo" in sys.argv:
         from lyric_overlay.cinematic.demo import run_demo
         return run_demo()
+    instance = SingleInstance()
+    if instance.already_running:
+        if START_HIDDEN_ARG not in sys.argv:
+            instance.notify_running()
+        return 0
     qInstallMessageHandler(qt_message_handler)
     ensure_directories()
     ensure_env_file()
@@ -238,9 +251,9 @@ def main() -> int:
     def check_updates(manual: bool = False) -> None:
         get_updater().check(manual=manual)
 
-    def wait_for_updater() -> None:
+    def stop_updater() -> None:
         if updater is not None:
-            updater.pool.waitForDone()
+            updater.shutdown()
 
     if QSystemTrayIcon.isSystemTrayAvailable():
         tray = QSystemTrayIcon(app)
@@ -271,15 +284,17 @@ def main() -> int:
     overlay.clear_lyrics_cache_requested.connect(clear_cache)
     overlay.overlay_hidden.connect(cinematic.pause_if_hidden)
     overlay.overlay_shown.connect(controller.resume_polling)
-    app.aboutToQuit.connect(controller.shutdown)
-    app.aboutToQuit.connect(wait_for_updater)
     app.aboutToQuit.connect(cinematic.shutdown)
+    app.aboutToQuit.connect(controller.shutdown)
+    app.aboutToQuit.connect(stop_updater)
+    instance.activated.connect(cinematic.show)
     overlay.set_track(None)
     overlay.set_lines("Starting Lyricfy…", "Connecting to Spotify playback")
     if START_HIDDEN_ARG in sys.argv and tray is not None:
         overlay.hide_to_tray()
     else:
         cinematic.show()
+    instance.listen()
     QTimer.singleShot(0, coordinator.reconnect)
     QTimer.singleShot(5000, check_updates)
     return app.exec()

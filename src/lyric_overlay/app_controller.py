@@ -24,17 +24,24 @@ class PlaybackSnapshot:
 
 
 class PlaybackWorker(QObject):
-    refreshed = Signal(object)
-    failed = Signal(str)
+    # The first argument is the worker itself, so late results can be ignored.
+    refreshed = Signal(object, object)
+    failed = Signal(object, str)
 
     # Error sesaat dari media session/COM tidak perlu ditampilkan ke user;
     # polling berikutnya biasanya langsung berhasil lagi.
     _TRANSIENT_WINERRORS = {-2147418110, -214741810}
 
-    def __init__(self, playback_client: PlaybackClient, poll_interval_ms: int) -> None:
+    def __init__(
+        self,
+        playback_client: PlaybackClient,
+        poll_interval_ms: int,
+        previous: PlaybackWorker | None = None,
+    ) -> None:
         super().__init__()
         self.playback_client = playback_client
         self.poll_interval_ms = poll_interval_ms
+        self._previous = previous
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -46,22 +53,31 @@ class PlaybackWorker(QObject):
         self._thread.start()
 
     def stop(self) -> None:
+        """Ask the thread to finish without blocking the GUI on an in-flight poll."""
         self._stop_event.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
-        self._thread = None
+
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
 
     def _run(self) -> None:
+        # Clients are not thread-safe; let the previous worker release this one first.
+        if self._previous is not None:
+            self._previous.join()
+            self._previous = None
         try:
             while not self._stop_event.is_set():
                 try:
                     track = self.playback_client.get_current_track()
                     if self._stop_event.is_set():
                         return
-                    self.refreshed.emit(track)
+                    self.refreshed.emit(self, track)
                 except Exception as exc:  # noqa: BLE001
-                    if not self._is_transient_error(exc):
-                        self.failed.emit(str(exc))
+                    if not self._stop_event.is_set() and not self._is_transient_error(exc):
+                        self.failed.emit(self, str(exc))
                 self._stop_event.wait(self.poll_interval_ms / 1000)
         finally:
             close = getattr(self.playback_client, "close", None)
@@ -182,6 +198,7 @@ class AppController(QObject):
     _LYRICS_RETRY_DELAY_SECONDS = 4.0
     _COVER_RETRY_DELAYS = (1.0, 2.0, 5.0)
     _FETCHING_LYRICS_STATUS = "Fetching lyrics..."
+    _SHUTDOWN_WAIT_SECONDS = 1.5
 
     def __init__(
         self,
@@ -200,6 +217,7 @@ class AppController(QObject):
         self.sync_engine = SyncEngine()
         self.snapshot = PlaybackSnapshot()
         self.worker: PlaybackWorker | None = None
+        self._stopping_workers: list[PlaybackWorker] = []
         self.lyrics_worker = LyricsWorker(lyrics_repository)
         self.cover_worker = CoverArtWorker(CoverArtRepository())
         self._last_track_refresh_at = 0.0
@@ -236,8 +254,10 @@ class AppController(QObject):
         self._start_worker()
 
     def stop(self) -> None:
+        self._stopping_workers = [worker for worker in self._stopping_workers if worker.is_alive()]
         if self.worker is not None:
             self.worker.stop()
+            self._stopping_workers.append(self.worker)
             self.worker = None
         self._render_timer.stop()
         self._lyrics_request_id += 1
@@ -246,10 +266,13 @@ class AppController(QObject):
         self.cover_worker.cancel_pending()
 
     def shutdown(self) -> None:
-        """Close sessions after in-flight fetches finish; do not block the GUI."""
+        """Close sessions after in-flight fetches finish; wait only briefly for polling."""
         self.stop()
         self.lyrics_worker.close()
         self.cover_worker.close()
+        deadline = time.monotonic() + self._SHUTDOWN_WAIT_SECONDS
+        for worker in self._stopping_workers:
+            worker.join(max(0.0, deadline - time.monotonic()))
 
     def apply_config(self, config: AppConfig) -> None:
         """Apply updated settings immediately and reschedule lyric rendering."""
@@ -263,6 +286,7 @@ class AppController(QObject):
         playback_client: PlaybackClient | None,
         config: AppConfig,
         unavailable_message: str | None = None,
+        start_polling: bool = True,
     ) -> None:
         self.stop()
         self._classic_frame = None
@@ -295,7 +319,8 @@ class AppController(QObject):
             return
 
         self.overlay.show_status("Playback client ready — waiting for Spotify")
-        self.start()
+        if start_polling:
+            self.start()
 
     def pause_polling(self) -> None:
         self.stop()
@@ -511,6 +536,16 @@ class AppController(QObject):
         self.overlay.show_status(self._FETCHING_LYRICS_STATUS)
         self.lyrics_worker.fetch(track, self._lyrics_request_id)
 
+    def refetch_missing_lyrics(self) -> None:
+        """Look up the current track again, e.g. after LRCLIB has been enabled."""
+        track = self.snapshot.track
+        lyrics = self.snapshot.lyrics
+        if track is None or lyrics is None or not lyrics.is_empty:
+            return
+        self._lyrics_retry_count = 0
+        self._request_lyrics(track)
+        self._render_current_state()
+
     def _retry_lyrics_if_needed(self, track: TrackInfo) -> None:
         lyrics = self.snapshot.lyrics
         if lyrics is None or lyrics.source != "none" or not lyrics.retryable:
@@ -528,13 +563,25 @@ class AppController(QObject):
         if self.worker is not None:
             return
 
+        previous = self._stopping_workers[-1] if self._stopping_workers else None
+        if previous is not None and previous.playback_client is not self.playback_client:
+            previous = None
         self.worker = PlaybackWorker(
             playback_client=self.playback_client,
             poll_interval_ms=self.config.poll_interval_ms,
+            previous=previous,
         )
-        self.worker.refreshed.connect(self.refresh)
-        self.worker.failed.connect(self.show_error)
+        self.worker.refreshed.connect(self._on_worker_refreshed)
+        self.worker.failed.connect(self._on_worker_failed)
         self.worker.start()
+
+    def _on_worker_refreshed(self, worker: PlaybackWorker, track: TrackInfo | None) -> None:
+        if worker is self.worker:
+            self.refresh(track)
+
+    def _on_worker_failed(self, worker: PlaybackWorker, message: str) -> None:
+        if worker is self.worker:
+            self.show_error(message)
 
     def _sync_render_timer(self, track: TrackInfo | None, adjusted_progress_ms: int, next_line) -> None:
         if track is None or not track.is_playing or next_line is None:
@@ -666,7 +713,9 @@ class AppController(QObject):
             return track.progress_ms
 
         elapsed_ms = int((time.monotonic() - self._last_track_refresh_at) * 1000)
-        return min(track.duration_ms, track.progress_ms + max(0, elapsed_ms))
+        progress_ms = track.progress_ms + max(0, elapsed_ms)
+        # Windows can report a duration of 0 until the timeline is ready.
+        return min(track.duration_ms, progress_ms) if track.duration_ms > 0 else progress_ms
 
     def _format_error_message(self, message: str) -> str:
         normalized = message.strip()

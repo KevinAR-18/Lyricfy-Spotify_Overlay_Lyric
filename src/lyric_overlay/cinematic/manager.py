@@ -113,8 +113,11 @@ class CinematicManager(QObject):
             self.window.releaseResources()
         self.controller.pause_polling()
 
+    def is_visible(self):
+        return self.overlay.isVisible() or bool(self.window and self.window.isVisible())
+
     def pause_if_hidden(self):
-        if not self.overlay.isVisible() and not (self.window and self.window.isVisible()):
+        if not self.is_visible():
             self.controller.pause_polling()
 
     def snap_home(self):
