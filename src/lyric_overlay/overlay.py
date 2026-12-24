@@ -1753,7 +1753,7 @@ class OverlayWindow(QWidget):
         first_line_words: list[str] = []
         second_line_words: list[str] = []
 
-        for word in words:
+        for index, word in enumerate(words):
             candidate = " ".join(first_line_words + [word]).strip()
             if not first_line_words and metrics.horizontalAdvance(word) > available_width:
                 first_line_words.append(metrics.elidedText(word, Qt.TextElideMode.ElideRight, available_width))
@@ -1762,7 +1762,8 @@ class OverlayWindow(QWidget):
             if not first_line_words or metrics.horizontalAdvance(candidate) <= available_width:
                 first_line_words.append(word)
                 continue
-            second_line_words.append(word)
+            second_line_words = words[index:]
+            break
 
         first_line = " ".join(first_line_words).strip()
         if not second_line_words:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import codecs
+import locale
 import os
 import re
 import threading
@@ -15,7 +17,7 @@ if TYPE_CHECKING:
     import requests
 
 
-TIMESTAMP_RE = re.compile(r"\[(\d{2}):(\d{2})(?:[.:](\d{2,3}))?\]")
+TIMESTAMP_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _SANITIZE_RE = re.compile(r'[<>:"/\\|?*]')
 _NON_WORD_RE = re.compile(r"[^\w\s]+")
 _ARTIST_SPLIT_RE = re.compile(
@@ -45,6 +47,17 @@ def artist_parts(value: str) -> set[str]:
 
 def debug_log(message: str) -> None:
     del message
+
+
+def read_lrc_text(path: Path) -> str:
+    data = path.read_bytes()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Older LRC editors save in the Windows ANSI code page.
+        return data.decode(locale.getencoding(), errors="replace")
 
 
 def parse_lrc(text: str, source: str) -> LyricsData:
@@ -187,7 +200,7 @@ class LyricsRepository:
             if not path.is_file():
                 continue
             try:
-                return parse_lrc(path.read_text(encoding="utf-8"), source=f"local:{path.name}")
+                return parse_lrc(read_lrc_text(path), source=f"local:{path.name}")
             except OSError:
                 continue
 
@@ -195,7 +208,7 @@ class LyricsRepository:
             if not path.is_file():
                 continue
             try:
-                return parse_lrc(path.read_text(encoding="utf-8"), source=f"local:{path.name}")
+                return parse_lrc(read_lrc_text(path), source=f"local:{path.name}")
             except OSError:
                 continue
         return LyricsData(source="local", lines=[])
@@ -204,6 +217,9 @@ class LyricsRepository:
         import requests
 
         duration_seconds = round(duration_ms / 1000)
+        if duration_seconds <= 0:
+            # The exact lookup matches on duration, so it cannot work yet.
+            return self._search_lrclib(artist=artist, title=title, duration_seconds=0)
         try:
             response = self._session.get(
                 "https://lrclib.net/api/get",
@@ -284,11 +300,17 @@ class LyricsRepository:
                 except (TypeError, ValueError):
                     item_duration_seconds = 0
 
-                if item_duration_seconds and abs(item_duration_seconds - duration_seconds) > 2:
+                if (
+                    duration_seconds > 0
+                    and item_duration_seconds
+                    and abs(item_duration_seconds - duration_seconds) > 2
+                ):
                     continue
 
                 lyrics = parse_lrc(synced, source="lrclib")
-                if not lyrics.is_empty and self.auto_save_fetched_lrc:
+                # Without a known duration this may be another version of the song,
+                # so do not persist it as the preferred local file.
+                if not lyrics.is_empty and self.auto_save_fetched_lrc and duration_seconds > 0:
                     self._save_fetched_lrc(artist=artist, title=title, text=synced)
                 return lyrics, False
         except (requests.RequestException, ValueError):
