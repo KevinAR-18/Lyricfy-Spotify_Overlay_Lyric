@@ -1,0 +1,25 @@
+# Lyricfy v1.6.6 Release Notes
+
+## Lyrics
+
+- **Fixed scrambled words in long lyrics:** When a lyric wraps to two lines, short words no longer jump back to the first line.
+- **More `.lrc` files work:** Local files that are not saved as UTF-8 can now be read, and timestamps such as `[1:02.00]`, `[00:10.5]`, and `[100:00.00]` are supported.
+- **Enabling LRCLIB takes effect immediately:** If the current song has no lyrics, Lyricfy looks them up again as soon as you apply the setting.
+- **Lyrics no longer jump to the start** when Windows has not reported the song duration yet.
+
+## Playback
+
+- **No more freezes when hiding or reconnecting:** The overlay no longer waits for a slow Windows media or Spotify response.
+- **Start Hidden no longer polls Spotify** until the overlay is shown.
+- **Spotify API mode:** Local files now get lyrics and are detected as separate songs. Rate limits follow the wait time Spotify asks for, and temporary Spotify server errors no longer trigger a 60-second pause.
+- **Lighter album covers:** Spotify API mode downloads a smaller image that is still sharp, and unchanged Windows covers are no longer processed on every poll.
+
+## Application
+
+- **One Lyricfy at a time:** Opening Lyricfy again shows the one that is already running.
+- **Exiting during an update download** cancels the download instead of keeping Lyricfy running in the background. Old installers in the Temp folder are cleaned up automatically.
+
+## Compatibility
+
+- Existing settings, the app's Spotify login, and local/downloaded `.lrc` files keep working without migration.
+- The batch `.lrc` downloader now stores its Spotify login separately, so it asks you to log in once more.

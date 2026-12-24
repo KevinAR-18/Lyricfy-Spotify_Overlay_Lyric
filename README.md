@@ -222,6 +222,7 @@ In development mode, runtime files stay in the project folder:
 ```text
 .env
 .spotify_cache
+.downloader.spotify_cache
 assets\lrc\
 assets\lrc\downloaded\
 ```
@@ -268,7 +269,8 @@ AUTOSTART_START_HIDDEN=false
 Important runtime files:
 
 - `.env`
-- `.spotify_cache`
+- `.spotify_cache` (app login)
+- `.downloader.spotify_cache` (batch downloader login)
 - `assets\lrc\`
 - `assets\lrc\downloaded\`
 
@@ -315,7 +317,7 @@ The downloader:
 - Saves downloaded files to `assets\lrc\downloaded\`
 - Writes a JSON report to `assets\lrc\downloaded\lrc_download_report.json` by default
 
-If Spotify login was already cached before these read-only scopes were added, delete `.spotify_cache` and run the downloader again to authorize the updated scopes.
+The downloader keeps its Spotify login in `.downloader.spotify_cache`, separate from the app, because it needs different scopes. It asks you to log in the first time you run it.
 
 ## Settings Panel
 
@@ -442,7 +444,7 @@ Example content:
 [00:18.20]And everything you do
 ```
 
-Lyricfy sanitizes invalid Windows filename characters when matching local files.
+Lyricfy sanitizes invalid Windows filename characters when matching local files. UTF-8 is recommended; UTF-16 and the Windows system encoding are also supported.
 
 Lyrics fetched from LRCLIB can be cached automatically as `.lrc` files in `assets/lrc/downloaded/`. This cache is reused on the next app launch and can be cleared from the settings panel.
 
@@ -471,7 +473,8 @@ The build script packages the app as a one-file windowed executable and includes
 - The overlay opens near the top-center of the screen
 - The overlay can appear first and continue connecting to Spotify in the background during startup
 - Closing the overlay hides it to the system tray instead of exiting
-- Hiding the overlay pauses Spotify polling until the overlay is shown again
+- Hiding the overlay, or starting hidden, pauses Spotify polling until the overlay is shown
+- Opening Lyricfy while it is already running shows the running overlay instead of starting a second one
 - The tray icon remains available for reopening settings or exiting the app
 - The app starts in `Non-API` mode by default unless you explicitly saved `API` mode in `.env`
 - If lyrics are available, the main line shows the current lyric and the second line shows `Title - Artist` briefly at the start of the song
@@ -496,7 +499,7 @@ The build script packages the app as a one-file windowed executable and includes
 - External synced lyrics may not exactly match the track version currently playing
 - Local `.lrc` files are the most reliable option when exact timing matters
 - Spotify polling defaults to 1 second for faster track change detection
-- Spotify API rate limiting is handled with a temporary cooldown message in the overlay
+- Spotify API rate limiting is handled with a temporary cooldown message in the overlay, using the wait time Spotify requests
 
 ## Sources
 
