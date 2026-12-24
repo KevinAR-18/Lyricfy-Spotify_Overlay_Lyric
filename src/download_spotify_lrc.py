@@ -9,7 +9,7 @@ from typing import Any, Iterable
 from spotipy import Spotify
 from spotipy.oauth2 import SpotifyOAuth
 
-from lyric_overlay.config import FETCHED_LRC_DIR, LRC_DIR, TOKEN_CACHE, ensure_directories, load_config
+from lyric_overlay.config import DOWNLOADER_TOKEN_CACHE, FETCHED_LRC_DIR, LRC_DIR, ensure_directories, load_config
 from lyric_overlay.lyrics import LyricsRepository, sanitize_filename
 
 
@@ -83,7 +83,7 @@ def create_spotify_client() -> Spotify:
         client_secret=config.spotify_client_secret,
         redirect_uri=config.spotify_redirect_uri,
         scope=SPOTIFY_READ_SCOPES,
-        cache_path=str(TOKEN_CACHE),
+        cache_path=str(DOWNLOADER_TOKEN_CACHE),
         open_browser=True,
     )
     return Spotify(auth_manager=auth_manager, requests_timeout=10)

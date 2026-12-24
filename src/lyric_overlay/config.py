@@ -52,6 +52,8 @@ ASSETS_DIR = APP_DATA_DIR / "assets"
 LRC_DIR = ASSETS_DIR / "lrc"
 FETCHED_LRC_DIR = LRC_DIR / "downloaded"
 TOKEN_CACHE = APP_DATA_DIR / ".spotify_cache"
+# The downloader needs other scopes; sharing one cache forces repeated logins.
+DOWNLOADER_TOKEN_CACHE = APP_DATA_DIR / ".downloader.spotify_cache"
 ENV_FILE = APP_DATA_DIR / ".env"
 FALLBACK_ENV_FILE = BASE_DIR / ".env"
 ICON_FILE = RESOURCE_DIR / "icon.ico"

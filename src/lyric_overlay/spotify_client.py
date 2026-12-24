@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -14,6 +15,8 @@ from .models import TrackInfo
 
 SPOTIFY_SCOPES = "user-read-currently-playing user-read-playback-state"
 RATE_LIMIT_COOLDOWN_SECONDS = 60
+# Largest size either presentation renders album artwork at.
+MIN_COVER_WIDTH_PX = 104
 
 # Windows media session can occasionally reject a COM/WinRT call after running for
 # a long time. Treat it as a transient miss instead of showing raw HRESULT text.
@@ -30,6 +33,22 @@ def stable_windows_track_id(source_app: str, artist: str, title: str, duration_m
     normalized_title = " ".join(title.casefold().split())
     duration_seconds = round(duration_ms / 1000) if duration_ms > 0 else 0
     return f"{source_app}:{normalized_artist}:{normalized_title}:{duration_seconds}"
+
+
+def pick_cover_url(images: list[dict[str, Any]]) -> str | None:
+    """Return the smallest cover that is still sharp, or the first one if sizes are unknown."""
+    large_enough = [image for image in images if (image.get("width") or 0) >= MIN_COVER_WIDTH_PX]
+    if large_enough:
+        return min(large_enough, key=lambda image: image["width"])["url"]
+    return images[0]["url"] if images else None
+
+
+def retry_after_seconds(headers) -> int:
+    try:
+        seconds = int((headers or {}).get("Retry-After"))
+    except (TypeError, ValueError):
+        return RATE_LIMIT_COOLDOWN_SECONDS
+    return max(1, seconds)
 
 
 class PlaybackClient(Protocol):
@@ -212,9 +231,10 @@ class WindowsMediaSpotifyClient:
         cached = self._cover_cache.get(track_id)
         if cached is not None:
             self._pending_cover = None
+            if self._last_cover_track_id != track_id:
+                self._last_cover_digest = hashlib.sha256(cached).digest()
             self._last_cover_track_id = track_id
             self._last_cover_album = album
-            self._last_cover_digest = hashlib.sha256(cached).digest()
             return cached
 
         if self._pending_cover is not None and self._pending_cover[0] != track_id:
@@ -381,6 +401,7 @@ class SpotifyApiClient:
         if not client_id or not client_secret or not redirect_uri:
             raise ValueError("Spotify credentials are incomplete in .env")
 
+        import requests
         import spotipy
         from spotipy import SpotifyException
         from spotipy.oauth2 import SpotifyOAuth
@@ -393,13 +414,11 @@ class SpotifyApiClient:
             cache_path=str(TOKEN_CACHE),
             open_browser=True,
         )
+        # spotipy's own session reports every 5xx as a 429 and drops Retry-After.
         self._spotify = spotipy.Spotify(
             auth_manager=auth_manager,
+            requests_session=requests.Session(),
             requests_timeout=3,
-            retries=0,
-            status_retries=0,
-            backoff_factor=0,
-            status_forcelist=(),
         )
         self._spotify_exception = SpotifyException
         self._rate_limited_until = 0.0
@@ -415,10 +434,13 @@ class SpotifyApiClient:
             payload = self._spotify.current_user_playing_track()
         except self._spotify_exception as exc:
             if exc.http_status == 429:
-                self._rate_limited_until = time.monotonic() + RATE_LIMIT_COOLDOWN_SECONDS
+                cooldown = retry_after_seconds(exc.headers)
+                self._rate_limited_until = time.monotonic() + cooldown
                 raise RuntimeError(
-                    f"Spotify API rate limit reached. Cooldown {RATE_LIMIT_COOLDOWN_SECONDS} seconds."
+                    f"Spotify API rate limit reached. Cooldown {cooldown} seconds."
                 ) from exc
+            if exc.http_status >= 500:
+                raise TransientPlaybackError(str(exc)) from exc
             raise RuntimeError(str(exc)) from exc
         if not payload or not payload.get("item"):
             return None
@@ -426,16 +448,18 @@ class SpotifyApiClient:
         item = payload["item"]
         artists = item.get("artists") or []
         images = (item.get("album") or {}).get("images") or []
+        artist_names = ", ".join(artist["name"] for artist in artists)
 
         return TrackInfo(
-            track_id=item["id"],
+            # Spotify local files have no ID, only a URI.
+            track_id=item.get("id") or item.get("uri") or f"local:{artist_names}:{item['name']}",
             title=item["name"],
-            artist=", ".join(artist["name"] for artist in artists),
+            artist=artist_names,
             album=(item.get("album") or {}).get("name", ""),
             duration_ms=item.get("duration_ms", 0),
-            progress_ms=payload.get("progress_ms", 0),
+            progress_ms=payload.get("progress_ms") or 0,
             is_playing=payload.get("is_playing", False),
-            cover_url=images[0]["url"] if images else None,
+            cover_url=pick_cover_url(images),
             cover_data=None,
         )
 
@@ -443,7 +467,7 @@ class SpotifyApiClient:
         return self._spotify.current_playback()
 
     def _cooldown_seconds_remaining(self) -> int:
-        remaining = int(self._rate_limited_until - time.monotonic())
+        remaining = math.ceil(self._rate_limited_until - time.monotonic())
         return remaining if remaining > 0 else 0
 
 
