@@ -419,13 +419,13 @@ This keeps Spotify playback detection responsive without polling too aggressivel
 
 `Lyric Offset (ms)` shifts the displayed lyric timing:
 
-- Negative values show lyrics earlier
-- Positive values show lyrics later
+- Positive values show lyrics earlier
+- Negative values show lyrics later
 
 Examples:
 
-- `-250` shows lyrics 250 ms earlier
-- `300` shows lyrics 300 ms later
+- `250` shows lyrics 250 ms earlier
+- `-300` shows lyrics 300 ms later
 
 ## Local LRC Files
 
