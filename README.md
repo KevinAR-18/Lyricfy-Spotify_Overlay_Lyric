@@ -10,7 +10,7 @@ Maintainers: see [RELEASE_GUIDE.md](RELEASE_GUIDE.md) for signing and publishing
 
 ## Preview
 
-See synced lyrics in action while Spotify plays, with three placement options to fit your desktop.
+See synced lyrics in action while Spotify plays, with three placement options to fit your desktop and an in-app Settings panel.
 
 ### Free Floating
 
@@ -30,6 +30,17 @@ Keep lyrics and optional album artwork visible beside the taskbar.
 ![Lyricfy's Taskbar Left overlay showing album artwork and an active lyric](assets/screenshots/taskbar-left.png)
 
 </details>
+
+### Settings
+
+Five tabs for startup and placement, playback, appearance, Cinematic style, and lyrics.
+
+
+|                               General                               |                              Playback                              |                               Appearance                               |
+| :--------------------------------------------------------------------: | :------------------------------------------------------------------: | :----------------------------------------------------------------------: |
+|   ![General settings tab](assets/screenshots/settings-general.png)   | ![Playback settings tab](assets/screenshots/settings-playback.png) | ![Appearance settings tab](assets/screenshots/settings-appearance.png) |
+|                            **Cinematic**                            |                             **Lyrics**                             |                                                                        |
+| ![Cinematic settings tab](assets/screenshots/settings-cinematic.png) |   ![Lyrics settings tab](assets/screenshots/settings-lyrics.png)   |                                                                        |
 
 ## Features
 
