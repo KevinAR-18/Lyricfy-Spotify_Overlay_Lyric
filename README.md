@@ -18,12 +18,6 @@ Move the lyric card wherever you like.
 
 ![Animated preview of the Free Floating lyric card](assets/screenshots/free-floating.gif)
 
-### Top Dock
-
-Keep the current line at the top of the screen.
-
-![Animated preview of the Top Dock lyric overlay](assets/screenshots/top-dock.gif)
-
 ### Taskbar Left
 
 Keep lyrics and optional album artwork visible beside the taskbar.
