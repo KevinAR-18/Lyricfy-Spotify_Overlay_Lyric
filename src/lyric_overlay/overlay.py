@@ -2021,6 +2021,8 @@ class OverlayWindow(QWidget):
             target_height = self._expanded_target_height(target_width)
         else:
             lyric_width, text_width = self._compact_layout_widths(target_width)
+            # Artwork plus both buttons leave less than 500 px; a larger minimum covers them.
+            self.compact_label.setMinimumWidth(min(500, lyric_width))
             self._refresh_compact_text(compact_width=lyric_width, text_width=text_width)
             target_height = self._compact_target_height(target_width)
         target_size = (target_width, target_height)

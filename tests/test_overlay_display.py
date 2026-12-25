@@ -570,6 +570,29 @@ def test_compact_width_accounts_for_visible_cover_and_controls():
     assert lyric_width < text_width
 
 
+@pytest.mark.parametrize("font_size", [11, 18])
+@pytest.mark.parametrize("lyric_lines", ["single", "current_next"])
+def test_wrapped_lyric_never_covers_card_buttons_beside_cover(font_size, lyric_lines):
+    overlay = _overlay()
+    overlay.load_config_values(replace(default_config(), show_album_cover=True,
+                                       lyric_font_size=font_size, lyric_lines=lyric_lines))
+    overlay.set_album_cover(_image_bytes())
+    overlay.set_track(_track(is_playing=True), lyrics_source="local")
+    overlay.show()
+    line = "A longer sample line wraps neatly onto a second row, so every single word stays easy to read"
+    overlay.set_lines(line, "The next line", transition_ms=0)
+    create_application().processEvents()
+
+    label, button = overlay.compact_label, overlay.settings_button
+    assert button.isVisible() and overlay.album_cover_label.isVisible()
+    label_right = label.mapTo(overlay, label.rect().topLeft()).x() + label.width()
+    assert label_right <= button.mapTo(overlay, button.rect().topLeft()).x()
+    metrics = label.fontMetrics()
+    assert all(metrics.horizontalAdvance(row) <= label.width() for row in label.text().split("\n"))
+    overlay.allow_exit()
+    overlay.close()
+
+
 def test_wrapped_lyrics_and_cover_share_center_alignment():
     overlay = _overlay()
     overlay._show_album_cover = True
